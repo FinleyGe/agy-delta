@@ -1,0 +1,18 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "delta",
+  "displayName": "Delta",
+  "version": "0.1.0",
+  "description": "Share Antigravity CLI and Desktop 2.0 sessions, sync Git worktrees, and collaborate live with teammates via Delta.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Show my Delta status and open the collaboration panel",
+    "Share this conversation and Git checkout with my Delta team",
+    "List or diff my Delta worktrees for this thread"
+  ],
+  "author": {
+    "name": "agy-delta"
+  },
+  "homepage": "https://delta.dev/docs/cli/build-a-plugin",
+  "repository": "https://github.com/finleyge/agy-delta"
+}

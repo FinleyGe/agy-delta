@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Antigravity Delta Panel</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0f1115;
+      --card: #171a21;
+      --border: #2a2f3a;
+      --text: #e6e8ee;
+      --muted: #9aa3b2;
+      --accent: #4c8dff;
+      --ok: #2ecc71;
+      --warn: #f1c40f;
+      --err: #e74c3c;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f6f8fa;
+        --card: #ffffff;
+        --border: #d0d7de;
+        --text: #1f2328;
+        --muted: #59636e;
+        --accent: #0969da;
+      }
+    }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px;
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+    }
+    h1 { font-size: 16px; margin: 0; }
+    .badge {
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .card h2 {
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin: 0 0 10px;
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input[type="text"] {
+      flex: 1;
+      min-width: 180px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text);
+      font-size: 13px;
+    }
+    button {
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--accent);
+      color: #fff;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: transparent;
+      color: var(--text);
+    }
+    .session {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      margin-bottom: 8px;
+      font-size: 13px;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .feed {
+      max-height: 280px;
+      overflow-y: auto;
+      font-size: 12px;
+      border-top: 1px solid var(--border);
+      margin-top: 8px;
+      padding-top: 8px;
+    }
+    .feed-item { margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px dashed var(--border); }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Antigravity × Delta Collaboration Panel</h1>
+      <div class="muted" id="meta">Connecting to daemon...</div>
+    </div>
+    <span class="badge" id="conn-badge">Connecting</span>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Join Shared Thread (Desktop Helper)</h2>
+      <div class="row">
+        <input id="join-link" type="text" placeholder="https://delta.dev/join/thread_..." />
+        <button onclick="prepareJoin()">Mount &amp; Prepare</button>
+      </div>
+      <div id="join-result" class="muted" style="margin-top:8px;"></div>
+    </section>
+
+    <section class="card">
+      <h2>Active Sessions &amp; Worktrees</h2>
+      <div id="sessions">Loading...</div>
+    </section>
+  </div>
+
+  <section class="card" style="margin-top:12px;">
+    <div class="row" style="justify-content:space-between;">
+      <h2 style="margin:0;">Live Remote Activity</h2>
+      <button class="secondary" onclick="refreshState()">Refresh</button>
+    </div>
+    <div id="feed" class="feed">
+      <div class="muted">Waiting for watch events...</div>
+    </div>
+  </section>
+
+  <script>
+    const feedEl = document.getElementById('feed');
+    const sessionsEl = document.getElementById('sessions');
+    const metaEl = document.getElementById('meta');
+    const badgeEl = document.getElementById('conn-badge');
+
+    async function refreshState() {
+      try {
+        const res = await fetch('/api/state');
+        const data = await res.json();
+        metaEl.textContent = `PID ${data.pid} · Delta: ${data.delta_bin || 'not found'}${data.contract_error ? ' · ' + data.contract_error : ''}`;
+        renderSessions(data.sessions || []);
+        badgeEl.textContent = 'Connected';
+      } catch (e) {
+        badgeEl.textContent = 'Disconnected';
+        metaEl.textContent = String(e);
+      }
+    }
+
+    function renderSessions(sessions) {
+      if (!sessions.length) {
+        sessionsEl.innerHTML = '<div class="muted">No active Delta-bound conversations. Run /delta share in a session or join above.</div>';
+        return;
+      }
+      sessionsEl.innerHTML = sessions.map(s => {
+        const b = s.binding || {};
+        const presence = (s.presence || []).map(u => u.name || u.user_id || 'Collaborator').join(', ') || 'none';
+        const wts = (s.worktrees || []).map(w => `${w.name} (${w.reference})`).join(', ') || b.checkout_dir || 'none';
+        return `
+          <div class="session">
+            <div class="row" style="justify-content:space-between;">
+              <strong>${escapeHtml(b.thread_id || 'unbound')}</strong>
+              <span class="badge">${escapeHtml(b.visibility || b.mount_mode || 'local')}</span>
+            </div>
+            <div class="mono muted">conv: ${escapeHtml(b.conversation_id)} · seq: ${b.next_sequence || 1} · pending: ${s.pending_count || 0}</div>
+            <div class="muted">watch: ${s.watching ? 'active' : 'off'} · mount: ${s.mounted ? 'active' : 'off'} · presence: ${escapeHtml(presence)}</div>
+            <div class="muted">worktrees: ${escapeHtml(wts)}</div>
+            ${b.last_error ? `<div style="color:var(--err);margin-top:4px;">${escapeHtml(b.last_error)}</div>` : ''}
+            <div class="row" style="margin-top:8px;">
+              ${b.share_url ? `<button class="secondary" onclick="copyText('${escapeAttr(b.share_url)}')">Copy Link</button>` : ''}
+              <button class="secondary" onclick="stopTurn('${escapeAttr(b.conversation_id)}')">Stop Turn</button>
+              <button class="secondary" onclick="unshare('${escapeAttr(b.conversation_id)}')">Make Private</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function prepareJoin() {
+      const link = document.getElementById('join-link').value.trim();
+      const out = document.getElementById('join-result');
+      if (!link) return;
+      out.textContent = 'Mounting thread worktrees...';
+      try {
+        const res = await fetch('/api/join/prepare', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ link })
+        });
+        const data = await res.json();
+        if (data.error) { out.textContent = 'Error: ' + data.error; return; }
+        out.innerHTML = `Mounted at <span class="mono">${escapeHtml(data.directory)}</span>. Open this folder as a workspace in Antigravity, or run <span class="mono">${escapeHtml(data.cli_hint)}</span>.`;
+      } catch (e) {
+        out.textContent = String(e);
+      }
+    }
+
+    async function stopTurn(conversation_id) {
+      await fetch('/api/stop', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ conversation_id }) });
+      refreshState();
+    }
+
+    async function unshare(conversation_id) {
+      await fetch('/api/unshare', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ conversation_id }) });
+      refreshState();
+    }
+
+    function copyText(text) {
+      if (navigator.clipboard) navigator.clipboard.writeText(text);
+    }
+
+    function addFeed(title, detail) {
+      if (feedEl.children.length === 1 && feedEl.children[0].classList.contains('muted')) {
+        feedEl.innerHTML = '';
+      }
+      const div = document.createElement('div');
+      div.className = 'feed-item';
+      div.innerHTML = `<strong>${escapeHtml(title)}</strong> <span class="muted">${new Date().toLocaleTimeString()}</span><div class="mono">${escapeHtml(detail)}</div>`;
+      feedEl.prepend(div);
+      while (feedEl.children.length > 50) feedEl.removeChild(feedEl.lastChild);
+    }
+
+    function connectSSE() {
+      const es = new EventSource('/api/events');
+      es.addEventListener('session_update', () => refreshState());
+      es.addEventListener('watch_event', e => {
+        try {
+          const payload = JSON.parse(e.data);
+          const ev = payload.event || {};
+          addFeed(`${payload.thread_id}: ${ev.type}`, JSON.stringify(ev).slice(0, 240));
+          refreshState();
+        } catch {}
+      });
+      es.onerror = () => { badgeEl.textContent = 'Reconnecting...'; };
+    }
+
+    function escapeHtml(s) {
+      return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+    function escapeAttr(s) {
+      return String(s || '').replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+    }
+
+    refreshState();
+    connectSSE();
+    setInterval(refreshState, 5000);
+  </script>
+</body>
+</html>

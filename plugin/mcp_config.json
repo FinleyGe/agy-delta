@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "delta": {
+      "command": "/bin/sh",
+      "args": ["-c", "exec \"${PLUGIN_ROOT}/bin/agy-delta\" mcp"]
+    }
+  }
+}

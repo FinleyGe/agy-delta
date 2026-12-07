@@ -1,0 +1,13 @@
+# Binaries & build artifacts
+/plugin/bin/agy-delta
+*.test
+*.out
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
+.delta/
+
+# MCP App frontend dependencies
+web/mcp-app/node_modules/
