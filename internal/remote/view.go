@@ -682,6 +682,7 @@ func RenderItem(item delta.WatchItem, thread string, edited bool) string {
 			b, _ := json.Marshal(rawIn)
 			sections = append(sections, "Input: "+clipForModel(string(b), 2_000, thread))
 		}
+		hasContentOutput := false
 		if entries, ok := tool["content"].([]any); ok {
 			for _, raw := range entries {
 				entry, ok := raw.(map[string]any)
@@ -692,6 +693,9 @@ func RenderItem(item delta.WatchItem, thread string, edited bool) string {
 				case "diff":
 					patch := firstNonEmptyStr(entry["patch"], entry["newText"], "")
 					path := firstNonEmptyStr(entry["path"], "a file")
+					if strings.TrimSpace(patch) != "" {
+						hasContentOutput = true
+					}
 					sections = append(sections, fmt.Sprintf("Changed %s:\n%s", path, clipForModel(patch, SectionLimit, thread)))
 				case "terminal":
 					tid := firstNonEmptyStr(entry["terminalId"], "")
@@ -700,19 +704,37 @@ func RenderItem(item delta.WatchItem, thread string, edited bool) string {
 					if blk, ok := entry["content"].(map[string]any); ok {
 						if blk["type"] == "text" {
 							if txt, ok := blk["text"].(string); ok {
-								sections = append(sections, clipForModel(txt, SectionLimit, thread))
+								if strings.TrimSpace(txt) != "" {
+									hasContentOutput = true
+									sections = append(sections, clipForModel(txt, SectionLimit, thread))
+								}
 								continue
 							}
 						}
 						b, _ := json.Marshal(blk)
-						sections = append(sections, clipForModel(string(b), SectionLimit, thread))
+						s := strings.TrimSpace(string(b))
+						if s != "" && s != "null" && s != "{}" {
+							hasContentOutput = true
+							sections = append(sections, clipForModel(string(b), SectionLimit, thread))
+						}
 					}
 				}
 			}
 		}
-		if rawOut, ok := tool["rawOutput"]; ok && rawOut != nil {
-			b, _ := json.Marshal(rawOut)
-			sections = append(sections, "Output:\n"+clipForModel(string(b), SectionLimit, thread))
+		if !hasContentOutput {
+			if rawOut, ok := tool["rawOutput"]; ok && rawOut != nil {
+				if s, ok := rawOut.(string); ok {
+					if strings.TrimSpace(s) != "" {
+						sections = append(sections, "Output:\n"+clipForModel(s, SectionLimit, thread))
+					}
+				} else {
+					b, _ := json.Marshal(rawOut)
+					s := strings.TrimSpace(string(b))
+					if s != "" && s != "null" && s != "{}" && s != "[]" {
+						sections = append(sections, "Output:\n"+clipForModel(string(b), SectionLimit, thread))
+					}
+				}
+			}
 		}
 		body = strings.Join(sections, "\n")
 	} else {

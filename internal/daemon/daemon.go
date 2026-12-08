@@ -12,11 +12,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/finleyge/agy-delta/internal/agy"
 	"github.com/finleyge/agy-delta/internal/delta"
 	"github.com/finleyge/agy-delta/internal/policy"
 	"github.com/finleyge/agy-delta/internal/protocol"
+	"github.com/finleyge/agy-delta/internal/remote"
 	"github.com/finleyge/agy-delta/internal/store"
 	"github.com/finleyge/agy-delta/internal/transcript"
 )
@@ -368,25 +370,12 @@ func (d *Daemon) processHook(ctx context.Context, p HookPayload) HookResponse {
 				InjectSteps: []InjectStep{{
 					SystemMessage: &InjectSystemMessage{
 						SystemMessage: "[Delta] Offline edits conflicted with remote thread changes (reload_required). Advise the user to run delta_thread_fork or delta_thread_discard.",
-						Metadata:      map[string]any{"user_markdown": "**Delta Sync Paused:** Offline edits conflicted with teammate changes. Use `/delta` to Fork & Restore or Discard."},
 					},
 				}},
 			}
 		}
 
-		var steps []InjectStep
-		for _, row := range sr.DrainRemoteContext() {
-			var meta map[string]any
-			if row.UserMarkdown != "" {
-				meta = map[string]any{"user_markdown": row.UserMarkdown}
-			}
-			steps = append(steps, InjectStep{
-				SystemMessage: &InjectSystemMessage{
-					SystemMessage: row.Text,
-					Metadata:      meta,
-				},
-			})
-		}
+		steps := buildRemoteInjectSteps(sr.DrainRemoteContext(), "")
 		sr.BeginTurn(p.LastUserInput)
 		return HookResponse{InjectSteps: steps}
 
@@ -443,7 +432,7 @@ func (d *Daemon) processHook(ctx context.Context, p HookPayload) HookResponse {
 			}
 		}
 		sr.SyncTranscript(p.TranscriptPath, false)
-		return HookResponse{Decision: "allow"}
+		return HookResponse{}
 
 	case "PostInvocation":
 		sr := d.getRuntime(p.ConversationID)
@@ -525,7 +514,7 @@ func (d *Daemon) onSessionStart(ctx context.Context, p HookPayload, cwd string) 
 		if !bound {
 			return HookResponse{}
 		}
-		deadline := time.Now().Add(800 * time.Millisecond)
+		deadline := time.Now().Add(2500 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			sr.mu.Lock()
 			done := sr.view.SnapshotDone
@@ -535,31 +524,20 @@ func (d *Daemon) onSessionStart(ctx context.Context, p HookPayload, cwd string) 
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		var steps []InjectStep
-		for _, row := range sr.DrainRemoteContext() {
-			var meta map[string]any
-			if row.UserMarkdown != "" {
-				meta = map[string]any{"user_markdown": row.UserMarkdown}
-			}
-			steps = append(steps, InjectStep{
-				SystemMessage: &InjectSystemMessage{
-					SystemMessage: row.Text,
-					Metadata:      meta,
-				},
-			})
-		}
+		sr.mu.Lock()
+		threadID := sr.binding.ThreadID
+		dir := sr.binding.CheckoutDir
+		managedBy := sr.binding.ExternalManagedBy
+		sr.mu.Unlock()
+
+		header := fmt.Sprintf("[Delta] Attached to thread %s (external mount managed by %s at %s). Recent thread history follows:", threadID, managedBy, dir)
+		steps := buildRemoteInjectSteps(sr.DrainRemoteContext(), header)
 		if len(steps) == 0 {
-			sr.mu.Lock()
-			threadID := sr.binding.ThreadID
-			dir := sr.binding.CheckoutDir
-			managedBy := sr.binding.ExternalManagedBy
-			sr.mu.Unlock()
-			steps = append(steps, InjectStep{
+			steps = []InjectStep{{
 				SystemMessage: &InjectSystemMessage{
-					SystemMessage: fmt.Sprintf("[Delta] Attached to thread %s (external mount managed by %s at %s). Use `delta_read_history` if you need earlier messages.", threadID, managedBy, dir),
-					Metadata:      map[string]any{"user_markdown": fmt.Sprintf("**Delta:** Attached to `%s` (`%s`)", threadID, managedBy)},
+					SystemMessage: fmt.Sprintf("[Delta] Attached to thread %s (external mount managed by %s at %s). Earlier thread history is still syncing and will be injected automatically on the next turn, or use `delta_read_history`.", threadID, managedBy, dir),
 				},
-			})
+			}}
 		}
 		return HookResponse{InjectSteps: steps}
 	}
@@ -596,8 +574,8 @@ func (d *Daemon) onSessionStart(ctx context.Context, p HookPayload, cwd string) 
 			}
 			_ = d.store.SaveSession(sb)
 			sr := d.getOrStartRuntime(sb)
-			// Briefly wait up to 1.2s for initial watch snapshot so SessionStart injects thread context immediately.
-			deadline := time.Now().Add(1200 * time.Millisecond)
+			// Briefly wait up to 2.5s for initial watch snapshot so SessionStart injects thread context immediately.
+			deadline := time.Now().Add(2500 * time.Millisecond)
 			for time.Now().Before(deadline) {
 				sr.mu.Lock()
 				done := sr.view.SnapshotDone
@@ -607,26 +585,14 @@ func (d *Daemon) onSessionStart(ctx context.Context, p HookPayload, cwd string) 
 				}
 				time.Sleep(50 * time.Millisecond)
 			}
-			var steps []InjectStep
-			for _, row := range sr.DrainRemoteContext() {
-				var meta map[string]any
-				if row.UserMarkdown != "" {
-					meta = map[string]any{"user_markdown": row.UserMarkdown}
-				}
-				steps = append(steps, InjectStep{
-					SystemMessage: &InjectSystemMessage{
-						SystemMessage: row.Text,
-						Metadata:      meta,
-					},
-				})
-			}
+			header := fmt.Sprintf("[Delta] Joined shared thread %s (workspace mounted at %s). Recent thread history follows:", pj.ThreadID, pj.Directory)
+			steps := buildRemoteInjectSteps(sr.DrainRemoteContext(), header)
 			if len(steps) == 0 {
-				steps = append(steps, InjectStep{
+				steps = []InjectStep{{
 					SystemMessage: &InjectSystemMessage{
 						SystemMessage: fmt.Sprintf("[Delta] Joined shared thread %s. Workspace mounted at %s. Use `delta_read_history` if you need earlier messages.", pj.ThreadID, pj.Directory),
-						Metadata:      map[string]any{"user_markdown": fmt.Sprintf("**Delta:** Joined thread `%s`", pj.ThreadID)},
 					},
-				})
+				}}
 			}
 			return HookResponse{InjectSteps: steps}
 		}
@@ -635,6 +601,112 @@ func (d *Daemon) onSessionStart(ctx context.Context, p HookPayload, cwd string) 
 	// 4. Check repository `.delta/settings.json` auto-sync policy.
 	_ = d.tryAutoSyncRepo(ctx, p, cwd)
 	return HookResponse{}
+}
+
+// maxInjectStepBytes caps each injected systemMessage step safely below Antigravity's
+// 48 KiB (49,152-byte) per-step truncation limit, leaving headroom for Antigravity's
+// <SYSTEM_MESSAGE> wrapper (~240 bytes).
+const maxInjectStepBytes = 40_000
+
+// buildRemoteInjectSteps packs drained remote rows chronologically into one or more
+// systemMessage steps without Metadata (Antigravity panics on non-empty
+// systemMessage.metadata maps), keeping each step within maxInjectStepBytes.
+func buildRemoteInjectSteps(rows []remote.RenderedRow, header string) []InjectStep {
+	return buildRemoteInjectStepsWithLimit(rows, header, maxInjectStepBytes)
+}
+
+func buildRemoteInjectStepsWithLimit(rows []remote.RenderedRow, header string, maxBytes int) []InjectStep {
+	if len(rows) == 0 {
+		return nil
+	}
+	var texts []string
+	for _, row := range rows {
+		if txt := strings.TrimSpace(row.Text); txt != "" {
+			texts = append(texts, txt)
+		}
+	}
+	if len(texts) == 0 {
+		return nil
+	}
+
+	pieces := make([]string, 0, len(texts)+1)
+	if h := strings.TrimSpace(header); h != "" {
+		pieces = append(pieces, h)
+	}
+	pieces = append(pieces, texts...)
+
+	if maxBytes <= 0 {
+		maxBytes = maxInjectStepBytes
+	}
+
+	var steps []InjectStep
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		steps = append(steps, InjectStep{
+			SystemMessage: &InjectSystemMessage{
+				SystemMessage: cur.String(),
+			},
+		})
+		cur.Reset()
+	}
+
+	for _, piece := range pieces {
+		if len(piece) > maxBytes {
+			flush()
+			for _, chunk := range splitUTF8ByBytes(piece, maxBytes) {
+				steps = append(steps, InjectStep{
+					SystemMessage: &InjectSystemMessage{
+						SystemMessage: chunk,
+					},
+				})
+			}
+			continue
+		}
+		if cur.Len() == 0 {
+			cur.WriteString(piece)
+			continue
+		}
+		if cur.Len()+2+len(piece) <= maxBytes {
+			cur.WriteString("\n\n")
+			cur.WriteString(piece)
+			continue
+		}
+		flush()
+		cur.WriteString(piece)
+	}
+	flush()
+	return steps
+}
+
+func splitUTF8ByBytes(s string, maxBytes int) []string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return []string{s}
+	}
+	var chunks []string
+	for len(s) > maxBytes {
+		end := maxBytes
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		if end == 0 {
+			_, size := utf8.DecodeRuneInString(s)
+			end = size
+		}
+		if nl := strings.LastIndexByte(s[:end], '\n'); nl >= end/2 && nl > 0 {
+			chunks = append(chunks, s[:nl])
+			s = s[nl+1:]
+			continue
+		}
+		chunks = append(chunks, s[:end])
+		s = s[end:]
+	}
+	if len(s) > 0 {
+		chunks = append(chunks, s)
+	}
+	return chunks
 }
 
 func (d *Daemon) ensureSessionFromDiskOrAuto(ctx context.Context, p HookPayload, cwd string) *SessionRuntime {
@@ -697,7 +769,7 @@ func (d *Daemon) tryBindExternal(ctx context.Context, p HookPayload, cwd string)
 		LastActivityAt:    time.Now().UTC(),
 	}
 	if d.deltaClient != nil {
-		sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
+		sctx, scancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		if st, err := d.deltaClient.ThreadStatus(sctx, threadID, delta.SourceID, p.ConversationID); err == nil {
 			if st.Producer != nil && st.Producer.NextSequence > 1 {
 				sb.NextSequence = st.Producer.NextSequence

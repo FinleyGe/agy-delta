@@ -131,3 +131,39 @@ func TestHookForwardsDeltaMuxAttachEnv(t *testing.T) {
 		t.Fatalf("expected ExternalManagedMount=false when DELTA_MUX_MANAGED_MOUNT=0, got %+v", got)
 	}
 }
+
+func TestHookStripsSystemMessageMetadataAndPostToolUseDecision(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p daemon.HookPayload
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		w.Header().Set("Content-Type", "application/json")
+		if p.HookEventName == "PostToolUse" {
+			_, _ = w.Write([]byte(`{"decision":"allow"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"injectSteps":[{"systemMessage":{"systemMessage":"hello","metadata":{"user_markdown":"banner"}}}]}`))
+	})
+	ipc := &daemon.IPCClient{
+		DataDir: t.TempDir(),
+		HTTP: &http.Client{
+			Transport: handlerTransport{h: handler},
+			Timeout:   3 * time.Second,
+		},
+	}
+
+	var out bytes.Buffer
+	if err := RunWithClient(context.Background(), "SessionStart", strings.NewReader(`{"conversationId":"c-meta","hookEventName":"SessionStart"}`), &out, t.TempDir(), "", ipc, false); err != nil {
+		t.Fatalf("SessionStart RunWithClient: %v", err)
+	}
+	if strings.Contains(out.String(), `"metadata"`) || !strings.Contains(out.String(), `"hello"`) {
+		t.Fatalf("expected metadata stripped and systemMessage preserved, got %s", out.String())
+	}
+
+	out.Reset()
+	if err := RunWithClient(context.Background(), "PostToolUse", strings.NewReader(`{"conversationId":"c-meta","hookEventName":"PostToolUse"}`), &out, t.TempDir(), "", ipc, false); err != nil {
+		t.Fatalf("PostToolUse RunWithClient: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected PostToolUse response {}, got %q", out.String())
+	}
+}

@@ -175,3 +175,96 @@ func TestRemoteViewCommentsAndBudget(t *testing.T) {
 		t.Fatalf("unexpected reply comment rendering:\n%s", rows[1].Text)
 	}
 }
+
+func TestRenderItemToolCallDeduplicatesRawOutput(t *testing.T) {
+	// 1. Both text content and rawOutput -> render content text once and omit rawOutput.
+	itemWithTextAndRaw := delta.WatchItem{
+		ID:   "tc_1",
+		Kind: "tool_call",
+		Content: map[string]any{
+			"title":  "Read config.json",
+			"status": "completed",
+			"content": []any{
+				map[string]any{
+					"type": "content",
+					"content": map[string]any{
+						"type": "text",
+						"text": "line 1\nline 2",
+					},
+				},
+			},
+			"rawOutput": "line 1\nline 2",
+		},
+	}
+	out1 := RenderItem(itemWithTextAndRaw, "t1", false)
+	if !strings.Contains(out1, "line 1\nline 2") {
+		t.Fatalf("expected text content in output, got:\n%s", out1)
+	}
+	if strings.Contains(out1, "Output:") {
+		t.Fatalf("expected rawOutput to be omitted when text content is present, got:\n%s", out1)
+	}
+
+	// 2. Diff content and rawOutput -> render diff and omit rawOutput.
+	itemWithDiffAndRaw := delta.WatchItem{
+		ID:   "tc_2",
+		Kind: "tool_call",
+		Content: map[string]any{
+			"title":  "Edit main.go",
+			"status": "completed",
+			"content": []any{
+				map[string]any{
+					"type":  "diff",
+					"path":  "main.go",
+					"patch": "@@ -1 +1 @@\n-old\n+new",
+				},
+			},
+			"rawOutput": map[string]any{"ok": true},
+		},
+	}
+	out2 := RenderItem(itemWithDiffAndRaw, "t1", false)
+	if !strings.Contains(out2, "Changed main.go:") || !strings.Contains(out2, "+new") {
+		t.Fatalf("expected diff content in output, got:\n%s", out2)
+	}
+	if strings.Contains(out2, "Output:") {
+		t.Fatalf("expected rawOutput to be omitted when diff content is present, got:\n%s", out2)
+	}
+
+	// 3. Only terminal content + string rawOutput -> render Terminal and plain-text Output without JSON-escaping.
+	itemWithTerminalAndRaw := delta.WatchItem{
+		ID:   "tc_3",
+		Kind: "tool_call",
+		Content: map[string]any{
+			"title":  "Run tests",
+			"status": "completed",
+			"content": []any{
+				map[string]any{
+					"type":       "terminal",
+					"terminalId": "term-123",
+				},
+			},
+			"rawOutput": "PASS\n\"quoted\"\n",
+		},
+	}
+	out3 := RenderItem(itemWithTerminalAndRaw, "t1", false)
+	if !strings.Contains(out3, "Terminal term-123") {
+		t.Fatalf("expected terminal line in output, got:\n%s", out3)
+	}
+	if !strings.Contains(out3, "Output:\nPASS\n\"quoted\"") {
+		t.Fatalf("expected plain-text rawOutput without JSON escaping, got:\n%s", out3)
+	}
+
+	// 4. No content + structured map rawOutput -> render Output with JSON object.
+	itemWithMapRaw := delta.WatchItem{
+		ID:   "tc_4",
+		Kind: "tool_call",
+		Content: map[string]any{
+			"title":     "Check status",
+			"status":    "completed",
+			"rawOutput": map[string]any{"healthy": true},
+		},
+	}
+	out4 := RenderItem(itemWithMapRaw, "t1", false)
+	if !strings.Contains(out4, "Output:\n{\"healthy\":true}") {
+		t.Fatalf("expected JSON-marshaled map rawOutput, got:\n%s", out4)
+	}
+}

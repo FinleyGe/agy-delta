@@ -71,7 +71,12 @@ func RunWithClient(ctx context.Context, eventFlag string, r io.Reader, w io.Writ
 		}
 	}
 
-	hctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	timeout := 4 * time.Second
+	if payload.HookEventName == "SessionStart" {
+		// SessionStart may wait briefly for the initial Delta watch snapshot on large threads.
+		timeout = 8 * time.Second
+	}
+	hctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	if autoStart {
@@ -90,6 +95,16 @@ func RunWithClient(ctx context.Context, eventFlag string, r io.Reader, w io.Writ
 	}
 	if payload.HookEventName == "PreToolUse" && resp.Decision == "" {
 		resp.Decision = "allow"
+	}
+	if payload.HookEventName == "PostToolUse" {
+		resp.Decision = ""
+	}
+	// Strip systemMessage.metadata as defense-in-depth against Antigravity's
+	// utils.ScrubInternalFields panic on non-empty map<string, string> fields.
+	for i := range resp.InjectSteps {
+		if resp.InjectSteps[i].SystemMessage != nil {
+			resp.InjectSteps[i].SystemMessage.Metadata = nil
+		}
 	}
 
 	out, err := json.Marshal(resp)

@@ -61,6 +61,9 @@ type HookPayload struct {
 }
 
 // InjectSystemMessage is the nested systemMessage shape required by Antigravity hooks.
+// Note: Metadata MUST remain nil/omitted in hook responses because Antigravity's
+// utils.ScrubInternalFields currently panics on non-empty map<string, string> fields
+// ("type mismatch: cannot convert string to message"), causing the hook to fail open.
 type InjectSystemMessage struct {
 	SystemMessage string         `json:"systemMessage"`
 	Metadata      map[string]any `json:"metadata,omitempty"`
@@ -136,7 +139,7 @@ type SetupRequest struct {
 
 // DaemonAPIVersion is bumped whenever daemon IPC routes or payload contracts change.
 // Clients automatically replace a running daemon reporting a lower api_version.
-const DaemonAPIVersion = 8
+const DaemonAPIVersion = 10
 
 // HealthResponse is returned by GET /health on the daemon Unix socket.
 type HealthResponse struct {

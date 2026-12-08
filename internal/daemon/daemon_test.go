@@ -16,9 +16,11 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/finleyge/agy-delta/internal/agy"
 	"github.com/finleyge/agy-delta/internal/delta"
+	"github.com/finleyge/agy-delta/internal/remote"
 	"github.com/finleyge/agy-delta/internal/store"
 )
 
@@ -367,6 +369,7 @@ case "$1 $2" in
   "thread watch")
     echo '{"type":"ready","thread_id":"th_mux_1","producer":{"source":"antigravity","external_id":"conv-mux-1","next_sequence":1,"turn":null}}'
     echo '{"type":"item","item":{"id":"mux_remote_1","kind":"user_message","after_id":null,"turn_id":null,"author":{"user_id":"u2","name":"Collaborator"},"created_at":100,"open":false,"content":{"text":"Check edge cases"}}}'
+    echo '{"type":"item","item":{"id":"mux_remote_2","kind":"agent_message","after_id":"mux_remote_1","turn_id":null,"author":{"user_id":"u3","name":"Delta Agent"},"created_at":101,"open":false,"content":{"text":"Follow-up context"}}}'
     echo '{"type":"live"}'
     sleep 5 &
     SPID=$!
@@ -429,8 +432,21 @@ esac
 	}, &startResp); err != nil {
 		t.Fatalf("SessionStart attach mode: %v", err)
 	}
-	if len(startResp.InjectSteps) == 0 || !strings.Contains(startResp.InjectSteps[0].SystemMessage.SystemMessage, "Check edge cases") {
-		t.Fatalf("expected watch remote message injected on SessionStart, got %+v", startResp)
+	if len(startResp.InjectSteps) != 1 || startResp.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 consolidated systemMessage step on SessionStart, got %+v", startResp)
+	}
+	sysMsg := startResp.InjectSteps[0].SystemMessage
+	if !strings.Contains(sysMsg.SystemMessage, "Check edge cases") || !strings.Contains(sysMsg.SystemMessage, "Follow-up context") {
+		t.Fatalf("expected both watch remote messages consolidated on SessionStart, got %q", sysMsg.SystemMessage)
+	}
+	if strings.Index(sysMsg.SystemMessage, "Check edge cases") > strings.Index(sysMsg.SystemMessage, "Follow-up context") {
+		t.Fatalf("expected remote messages in chronological order, got %q", sysMsg.SystemMessage)
+	}
+	if sysMsg.Metadata != nil {
+		t.Fatalf("expected nil Metadata on SessionStart InjectSystemMessage (Antigravity proto scrubber panics on map<string,string>), got %+v", sysMsg.Metadata)
+	}
+	if rawJSON, err := json.Marshal(startResp); err != nil || strings.Contains(string(rawJSON), `"metadata"`) {
+		t.Fatalf("expected marshaled SessionStart response without metadata field, err=%v json=%s", err, string(rawJSON))
 	}
 
 	// Verify persisted binding and /api/status external mount metadata.
@@ -475,13 +491,14 @@ esac
 	}, &hookResp); err != nil || hookResp.Decision != "allow" {
 		t.Fatalf("PreToolUse: err=%v resp=%+v", err, hookResp)
 	}
+	var postToolResp HookResponse
 	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
 		ConversationID: "conv-mux-1",
 		HookEventName:  "PostToolUse",
 		ToolCall:       &ToolCallPayload{ID: "tc-mux-1", Name: "edit_file"},
 		TranscriptPath: trPath,
-	}, &hookResp); err != nil {
-		t.Fatalf("PostToolUse: %v", err)
+	}, &postToolResp); err != nil || postToolResp.Decision != "" {
+		t.Fatalf("PostToolUse: err=%v resp=%+v (expected empty decision)", err, postToolResp)
 	}
 	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
 		ConversationID: "conv-mux-1",
@@ -693,5 +710,94 @@ func TestEnsureDaemonReplacesStaleDaemon(t *testing.T) {
 
 	if IsPIDAlive(stalePID) {
 		t.Fatalf("expected stale daemon pid %d to be stopped", stalePID)
+	}
+}
+
+func TestBuildRemoteInjectStepsChunking(t *testing.T) {
+	// 1. Small batch (<= maxInjectStepBytes) consolidates into 1 step in chronological order with nil Metadata.
+	smallRows := []remote.RenderedRow{
+		{ID: "r1", Text: "first message"},
+		{ID: "r2", Text: "second message"},
+	}
+	smallSteps := buildRemoteInjectSteps(smallRows, "Header line:")
+	if len(smallSteps) != 1 || smallSteps[0].SystemMessage == nil {
+		t.Fatalf("expected 1 consolidated step, got %+v", smallSteps)
+	}
+	if smallSteps[0].SystemMessage.Metadata != nil {
+		t.Fatalf("expected nil Metadata, got %+v", smallSteps[0].SystemMessage.Metadata)
+	}
+	gotSmall := smallSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(gotSmall, "Header line:") ||
+		strings.Index(gotSmall, "first message") >= strings.Index(gotSmall, "second message") {
+		t.Fatalf("expected chronological consolidation with header, got %q", gotSmall)
+	}
+
+	// 2. Large multi-row batch (~100 KB) splits into multiple steps each <= maxInjectStepBytes, preserving all rows.
+	var largeRows []remote.RenderedRow
+	markers := []string{"MARKER_OLDEST", "MARKER_MID_1", "MARKER_MID_2", "MARKER_MID_3", "MARKER_NEWEST"}
+	for i, m := range markers {
+		txt := m + "\n" + strings.Repeat("x", 22_000) + "_" + string(rune('A'+i))
+		largeRows = append(largeRows, remote.RenderedRow{ID: m, Text: txt})
+	}
+	largeSteps := buildRemoteInjectSteps(largeRows, "Joined thread:")
+	if len(largeSteps) < 3 {
+		t.Fatalf("expected multiple steps for ~110KB payload, got %d", len(largeSteps))
+	}
+	var combined strings.Builder
+	for i, st := range largeSteps {
+		if st.SystemMessage == nil {
+			t.Fatalf("step %d missing SystemMessage", i)
+		}
+		if st.SystemMessage.Metadata != nil {
+			t.Fatalf("step %d has non-nil Metadata: %+v", i, st.SystemMessage.Metadata)
+		}
+		if len(st.SystemMessage.SystemMessage) > maxInjectStepBytes {
+			t.Fatalf("step %d exceeds maxInjectStepBytes (%d > %d)", i, len(st.SystemMessage.SystemMessage), maxInjectStepBytes)
+		}
+		if i > 0 {
+			combined.WriteString("\n\n")
+		}
+		combined.WriteString(st.SystemMessage.SystemMessage)
+	}
+	joined := combined.String()
+	prevIdx := -1
+	for _, m := range markers {
+		idx := strings.Index(joined, m)
+		if idx == -1 {
+			t.Fatalf("missing marker %q in chunked output", m)
+		}
+		if idx <= prevIdx {
+			t.Fatalf("marker %q out of order (%d <= %d)", m, idx, prevIdx)
+		}
+		prevIdx = idx
+	}
+
+	// 3. Single oversized row with multi-byte UTF-8 characters + newlines splits into valid UTF-8 chunks <= maxBytes.
+	line := strings.Repeat("中", 15) + "\n"
+	oversized := strings.Repeat(line, 20)
+	maxBytes := 120
+	utf8Steps := buildRemoteInjectStepsWithLimit([]remote.RenderedRow{{ID: "big", Text: oversized}}, "", maxBytes)
+	if len(utf8Steps) < 2 {
+		t.Fatalf("expected multiple UTF-8 chunks, got %d", len(utf8Steps))
+	}
+	var rebuilt strings.Builder
+	for i, st := range utf8Steps {
+		chunk := st.SystemMessage.SystemMessage
+		if len(chunk) > maxBytes {
+			t.Fatalf("chunk %d exceeds maxBytes (%d > %d)", i, len(chunk), maxBytes)
+		}
+		if !utf8.ValidString(chunk) {
+			t.Fatalf("chunk %d is not valid UTF-8: %q", i, chunk)
+		}
+		rebuilt.WriteString(chunk)
+	}
+	// Note: newline-aligned split consumes the splitting '\n', so compare ignoring '\n'.
+	if strings.ReplaceAll(rebuilt.String(), "\n", "") != strings.ReplaceAll(oversized, "\n", "") {
+		t.Fatalf("content lost during UTF-8 splitting")
+	}
+
+	// 4. Empty rows with non-empty header returns nil.
+	if got := buildRemoteInjectSteps([]remote.RenderedRow{{ID: "empty", Text: "   \n\t "}}, "Header"); got != nil {
+		t.Fatalf("expected nil for empty rows, got %+v", got)
 	}
 }
