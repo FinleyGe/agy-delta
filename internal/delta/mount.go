@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -68,9 +67,7 @@ func (c *Client) StartThreadMount(ctx context.Context, thread, owner string, joi
 
 func (c *Client) startMountProcess(ctx context.Context, args []string, expectedOwner string) (*MountProcess, error) {
 	cmd := exec.Command(c.BinPath, args...)
-	if len(c.Env) > 0 {
-		cmd.Env = append(os.Environ(), c.Env...)
-	}
+	cmd.Env = c.effectiveEnv()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("mount stdout pipe: %w", err)

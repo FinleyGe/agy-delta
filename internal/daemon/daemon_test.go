@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -217,6 +220,18 @@ func TestDaemonShareHooksOutboxWatchAndSubagent(t *testing.T) {
 		t.Fatalf("unexpected share response: %+v", shareResp)
 	}
 
+	// Standalone session must report external_mount=false and own its mount.
+	var standaloneStatus map[string]any
+	if err := ipc.PostJSON(ctx, "/api/status", map[string]any{"conversation_id": "conv-1"}, &standaloneStatus); err != nil {
+		t.Fatalf("POST /api/status standalone: %v", err)
+	}
+	if standaloneStatus["bound"] != true || standaloneStatus["external_mount"] != false {
+		t.Fatalf("expected standalone bound=true external_mount=false, got %+v", standaloneStatus)
+	}
+	if sum, _ := standaloneStatus["summary"].(map[string]any); sum["mounted"] != true {
+		t.Fatalf("expected standalone summary.mounted=true, got %+v", sum)
+	}
+
 	// Wait briefly for watch snapshot `remote_1` to arrive
 	time.Sleep(250 * time.Millisecond)
 
@@ -314,5 +329,369 @@ func TestDaemonShareHooksOutboxWatchAndSubagent(t *testing.T) {
 	cancel()
 	if err := <-srvErr; err != nil {
 		t.Fatalf("daemon Serve exit error: %v", err)
+	}
+}
+
+func TestDaemonExternalAttachModeLifecycle(t *testing.T) {
+	dataDir := t.TempDir()
+	workDir := t.TempDir()
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+	appendLog := filepath.Join(t.TempDir(), "appends.jsonl")
+
+	fakeBin := filepath.Join(t.TempDir(), "delta")
+	script := `#!/bin/sh
+if [ "$1" = "--json" ]; then
+  shift
+fi
+printf '%s %s %s\n' "$1" "$2" "$3" >> "` + callLog + `"
+case "$1 $2" in
+  "thread contract")
+    echo '{"operation":"contract","min":8,"max":13}'
+    exit 0
+    ;;
+  "thread status")
+    echo '{"operation":"status","thread_id":"th_mux_1","url":"https://delta.dev/join/th_mux_1","visibility":"organization","access":{"state":"granted","is_owner":true},"producer":{"source":"antigravity","external_id":"conv-mux-1","next_sequence":1,"turn":null}}'
+    exit 0
+    ;;
+  "thread append")
+    shift 2
+    THREAD="$1"
+    while IFS= read -r line; do
+      printf '%s\n' "$line" >> "` + appendLog + `"
+      seq=$(printf '%s' "$line" | sed -n 's/.*"sequence":\([0-9]*\).*/\1/p')
+      next=$((seq + 1))
+      echo "{\"operation\":\"appended\",\"thread_id\":\"$THREAD\",\"sequence\":$seq,\"next_sequence\":$next,\"duplicate\":false,\"version\":\"v1\",\"disposition\":\"recorded\",\"turn_sequence\":null}"
+    done
+    exit 0
+    ;;
+  "thread watch")
+    echo '{"type":"ready","thread_id":"th_mux_1","producer":{"source":"antigravity","external_id":"conv-mux-1","next_sequence":1,"turn":null}}'
+    echo '{"type":"item","item":{"id":"mux_remote_1","kind":"user_message","after_id":null,"turn_id":null,"author":{"user_id":"u2","name":"Collaborator"},"created_at":100,"open":false,"content":{"text":"Check edge cases"}}}'
+    echo '{"type":"live"}'
+    sleep 5 &
+    SPID=$!
+    trap "kill $SPID 2>/dev/null; exit 0" TERM INT
+    wait $SPID
+    exit 0
+    ;;
+  "thread capture")
+    echo '{"ok":true}'
+    exit 0
+    ;;
+  *)
+    echo '{"ok":true}'
+    exit 0
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	dc, err := delta.NewClient(fakeBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := New(Config{
+		DataDir:     dataDir,
+		DeltaClient: dc,
+		IdleTTL:     time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	defer d.Shutdown()
+
+	ipc := &IPCClient{
+		DataDir: dataDir,
+		HTTP: &http.Client{
+			Transport: handlerTransport{h: d.Handler()},
+			Timeout:   5 * time.Second,
+		},
+	}
+	ctx := context.Background()
+
+	trPath := filepath.Join(t.TempDir(), "transcript.jsonl")
+	_ = os.WriteFile(trPath, []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nAttach mode task\n</USER_REQUEST>"}`+"\n"), 0644)
+
+	// 1. SessionStart with delta-mux env metadata binds directly to th_mux_1 without thread create/mount.
+	var startResp HookResponse
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID:       "conv-mux-1",
+		HookEventName:        "SessionStart",
+		Cwd:                  workDir,
+		TranscriptPath:       trPath,
+		ExternalThreadID:     "th_mux_1",
+		ExternalWorktreeRef:  "wt_mux_ref_1",
+		ExternalMountDir:     workDir,
+		ExternalNodeID:       "node_mux_1",
+		ExternalManagedMount: true,
+	}, &startResp); err != nil {
+		t.Fatalf("SessionStart attach mode: %v", err)
+	}
+	if len(startResp.InjectSteps) == 0 || !strings.Contains(startResp.InjectSteps[0].SystemMessage.SystemMessage, "Check edge cases") {
+		t.Fatalf("expected watch remote message injected on SessionStart, got %+v", startResp)
+	}
+
+	// Verify persisted binding and /api/status external mount metadata.
+	sb, err := d.store.GetSession("conv-mux-1")
+	if err != nil || sb == nil {
+		t.Fatalf("expected persisted binding for conv-mux-1, got sb=%+v err=%v", sb, err)
+	}
+	if sb.ThreadID != "th_mux_1" || sb.CheckoutDir != workDir || sb.CheckoutRef != "wt_mux_ref_1" ||
+		!sb.ExternalMount || sb.ExternalManagedBy != "delta-mux" || sb.ExternalNodeID != "node_mux_1" ||
+		sb.MountMode != store.MountModeExternal {
+		t.Fatalf("unexpected attach-mode binding: %+v", sb)
+	}
+
+	var statusResp map[string]any
+	if err := ipc.PostJSON(ctx, "/api/status", map[string]any{"conversation_id": "conv-mux-1"}, &statusResp); err != nil {
+		t.Fatalf("POST /api/status: %v", err)
+	}
+	if statusResp["bound"] != true || statusResp["external_mount"] != true || statusResp["managed_by"] != "delta-mux" {
+		t.Fatalf("expected external_mount=true managed_by=delta-mux in status, got %+v", statusResp)
+	}
+	sumMap, _ := statusResp["summary"].(map[string]any)
+	if sumMap["external_mount"] != true || sumMap["managed_by"] != "delta-mux" || sumMap["mounted"] != false || sumMap["watching"] != true {
+		t.Fatalf("unexpected attach-mode summary: %+v", sumMap)
+	}
+
+	// 2. Run PreInvocation, PreToolUse, PostToolUse, and SessionEnd.
+	var hookResp HookResponse
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-mux-1",
+		HookEventName:  "PreInvocation",
+		LastUserInput:  "Implement attach mode",
+		TranscriptPath: trPath,
+		Cwd:            workDir,
+	}, &hookResp); err != nil {
+		t.Fatalf("PreInvocation: %v", err)
+	}
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-mux-1",
+		HookEventName:  "PreToolUse",
+		ToolCall:       &ToolCallPayload{ID: "tc-mux-1", Name: "edit_file"},
+		TranscriptPath: trPath,
+	}, &hookResp); err != nil || hookResp.Decision != "allow" {
+		t.Fatalf("PreToolUse: err=%v resp=%+v", err, hookResp)
+	}
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-mux-1",
+		HookEventName:  "PostToolUse",
+		ToolCall:       &ToolCallPayload{ID: "tc-mux-1", Name: "edit_file"},
+		TranscriptPath: trPath,
+	}, &hookResp); err != nil {
+		t.Fatalf("PostToolUse: %v", err)
+	}
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-mux-1",
+		HookEventName:  "SessionEnd",
+		TranscriptPath: trPath,
+	}, &hookResp); err != nil {
+		t.Fatalf("SessionEnd: %v", err)
+	}
+	if d.getRuntime("conv-mux-1") != nil {
+		t.Fatalf("expected runtime for conv-mux-1 stopped and removed after SessionEnd")
+	}
+
+	// Verify transcript events flushed synchronously on SessionEnd.
+	appendedBytes, err := os.ReadFile(appendLog)
+	if err != nil || !strings.Contains(string(appendedBytes), `"sessionUpdate":"user_message"`) || !strings.Contains(string(appendedBytes), `"state":"idle"`) {
+		t.Fatalf("expected user_message and idle flushed on SessionEnd, got err=%v content=%s", err, string(appendedBytes))
+	}
+
+	// 3. Second sequential agy session in the same delta-mux worktree binds cleanly without breaking conv-mux-1.
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID:       "conv-mux-2",
+		HookEventName:        "SessionStart",
+		Cwd:                  workDir,
+		ExternalThreadID:     "th_mux_1",
+		ExternalWorktreeRef:  "wt_mux_ref_1",
+		ExternalMountDir:     workDir,
+		ExternalNodeID:       "node_mux_1",
+		ExternalManagedMount: true,
+	}, &startResp); err != nil {
+		t.Fatalf("second SessionStart: %v", err)
+	}
+	sb2, err := d.store.GetSession("conv-mux-2")
+	if err != nil || sb2 == nil || sb2.ThreadID != "th_mux_1" || sb2.ExternalID != "conv-mux-2" || !sb2.ExternalMount {
+		t.Fatalf("unexpected second session binding: sb2=%+v err=%v", sb2, err)
+	}
+	if sb1Again, _ := d.store.GetSession("conv-mux-1"); sb1Again == nil || sb1Again.ThreadID != "th_mux_1" {
+		t.Fatalf("first session binding should remain intact, got %+v", sb1Again)
+	}
+
+	// 4. Fallback auto-bind on PreInvocation when SessionStart was skipped.
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID:       "conv-mux-3",
+		HookEventName:        "PreInvocation",
+		LastUserInput:        "Fallback bind turn",
+		Cwd:                  workDir,
+		ExternalThreadID:     "th_mux_1",
+		ExternalWorktreeRef:  "wt_mux_ref_1",
+		ExternalMountDir:     workDir,
+		ExternalManagedMount: true,
+	}, &hookResp); err != nil {
+		t.Fatalf("fallback PreInvocation: %v", err)
+	}
+	sb3, err := d.store.GetSession("conv-mux-3")
+	if err != nil || sb3 == nil || sb3.ThreadID != "th_mux_1" || !sb3.ExternalMount {
+		t.Fatalf("expected fallback attach binding for conv-mux-3, got sb3=%+v err=%v", sb3, err)
+	}
+
+	// Shut down daemon and verify delta CLI call log never invoked thread create, worktree create/attach, or any mount/unmount.
+	d.Shutdown()
+
+	callsBytes, err := os.ReadFile(callLog)
+	if err != nil {
+		t.Fatalf("read call log: %v", err)
+	}
+	calls := string(callsBytes)
+	for _, forbidden := range []string{"thread create", "worktree create", "worktree attach", "thread mount", "worktree mount", "unmount"} {
+		if strings.Contains(calls, forbidden) {
+			t.Fatalf("attach mode must never invoke %q, call log:\n%s", forbidden, calls)
+		}
+	}
+	for _, required := range []string{"thread watch", "thread append", "thread capture start", "thread capture stop"} {
+		if !strings.Contains(calls, required) {
+			t.Fatalf("expected %q in attach-mode call log, got:\n%s", required, calls)
+		}
+	}
+}
+
+func TestHealthAPIVersion(t *testing.T) {
+	dataDir := t.TempDir()
+	d, err := New(Config{DataDir: dataDir, IdleTTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Shutdown()
+
+	ipc := &IPCClient{
+		DataDir: dataDir,
+		HTTP: &http.Client{
+			Transport: handlerTransport{h: d.Handler()},
+			Timeout:   5 * time.Second,
+		},
+	}
+	hr, ok := ipc.Health(context.Background())
+	if !ok || !hr.OK || hr.PID != os.Getpid() || hr.APIVersion != DaemonAPIVersion {
+		t.Fatalf("unexpected health response: ok=%v hr=%+v", ok, hr)
+	}
+}
+
+func TestHelperDaemonProcess(t *testing.T) {
+	mode := os.Getenv("GO_TEST_HELPER_DAEMON")
+	if mode == "" {
+		return
+	}
+	sockPath := os.Getenv("GO_TEST_HELPER_SOCK")
+	if sockPath == "" {
+		dataDir := os.Getenv("AGY_DELTA_DATA_DIR")
+		sockPath = store.SocketPath(dataDir)
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		os.Exit(2)
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	}()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		if mode == "stale" {
+			// Simulate legacy daemon without api_version field.
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pid": os.Getpid()})
+			return
+		}
+		writeJSON(w, http.StatusOK, HealthResponse{
+			OK:         true,
+			PID:        os.Getpid(),
+			APIVersion: DaemonAPIVersion,
+		})
+	})
+
+	srv := &http.Server{Handler: mux}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigCh
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	_ = srv.Serve(ln)
+	os.Exit(0)
+}
+
+func TestEnsureDaemonReplacesStaleDaemon(t *testing.T) {
+	dataDir := t.TempDir()
+	ipc := NewIPCClient(dataDir)
+	t.Cleanup(func() {
+		_ = os.Remove(ipc.SocketPath)
+	})
+
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a simulated stale daemon process that omits api_version on /health.
+	staleCmd := exec.Command(testBin, "-test.run=^TestHelperDaemonProcess$")
+	staleCmd.Env = append(os.Environ(),
+		"GO_TEST_HELPER_DAEMON=stale",
+		"GO_TEST_HELPER_SOCK="+ipc.SocketPath,
+	)
+	if err := staleCmd.Start(); err != nil {
+		t.Fatalf("start stale helper: %v", err)
+	}
+	stalePID := staleCmd.Process.Pid
+	go func() { _ = staleCmd.Wait() }()
+	t.Cleanup(func() {
+		if IsPIDAlive(stalePID) {
+			_ = syscall.Kill(stalePID, syscall.SIGKILL)
+		}
+	})
+
+	ctx := context.Background()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if hr, ok := ipc.Health(ctx); ok && hr.PID == stalePID {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	hr, ok := ipc.Health(ctx)
+	if !ok || hr.PID != stalePID || hr.APIVersion != 0 {
+		t.Fatalf("expected stale daemon ready with api_version=0, got ok=%v hr=%+v", ok, hr)
+	}
+
+	// Build a wrapper script that EnsureDaemon will launch as `<selfBin> daemon`.
+	fakeSelfBin := filepath.Join(t.TempDir(), "fake-agy-delta")
+	wrapper := "#!/bin/sh\nexport GO_TEST_HELPER_DAEMON=new\nexec \"" + testBin + "\" -test.run=^TestHelperDaemonProcess$\n"
+	if err := os.WriteFile(fakeSelfBin, []byte(wrapper), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ipc.EnsureDaemon(ctx, fakeSelfBin); err != nil {
+		t.Fatalf("EnsureDaemon failed to replace stale daemon: %v", err)
+	}
+
+	newHR, newOK := ipc.Health(ctx)
+	if !newOK || !newHR.OK || newHR.APIVersion != DaemonAPIVersion || newHR.PID == stalePID {
+		t.Fatalf("expected upgraded daemon health, got ok=%v hr=%+v (stalePID=%d)", newOK, newHR, stalePID)
+	}
+	t.Cleanup(func() {
+		if newHR.PID > 0 && newHR.PID != os.Getpid() {
+			_ = syscall.Kill(newHR.PID, syscall.SIGTERM)
+		}
+	})
+
+	if IsPIDAlive(stalePID) {
+		t.Fatalf("expected stale daemon pid %d to be stopped", stalePID)
 	}
 }

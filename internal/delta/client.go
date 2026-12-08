@@ -62,15 +62,34 @@ func NewClient(binPath string) (*Client, error) {
 	return &Client{BinPath: binPath}, nil
 }
 
-func (c *Client) runJSON(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, []byte, error) {
-	fullArgs := append([]string{"--json"}, args...)
-	cmd := exec.CommandContext(ctx, c.BinPath, fullArgs...)
+// CleanEnv strips Delta agent-thread context variables that can hijack child `delta` CLI calls.
+func CleanEnv(base []string) []string {
+	out := make([]string, 0, len(base))
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "DELTA_CURRENT_THREAD_ID=") ||
+			strings.HasPrefix(kv, "DELTA_CLI_INTEGRATION=") ||
+			strings.HasPrefix(kv, "DELTA_THREAD_TITLE=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func (c *Client) effectiveEnv() []string {
+	env := CleanEnv(os.Environ())
+	if len(c.Env) > 0 {
+		env = append(env, c.Env...)
+	}
+	return env
+}
+
+func (c *Client) run(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, []byte, error) {
+	cmd := exec.CommandContext(ctx, c.BinPath, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	if len(c.Env) > 0 {
-		cmd.Env = append(os.Environ(), c.Env...)
-	}
+	cmd.Env = c.effectiveEnv()
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -87,10 +106,19 @@ func (c *Client) runJSON(ctx context.Context, dir string, stdin []byte, args ...
 	if err != nil {
 		return stdout.Bytes(), stderr.Bytes(), SanitizeCLIError("delta "+strings.Join(args, " "), stdout.Bytes(), stderr.Bytes(), err)
 	}
-	if ce := extractEnvelopeError(stdout.Bytes()); ce != nil {
-		return stdout.Bytes(), stderr.Bytes(), ce
-	}
 	return stdout.Bytes(), stderr.Bytes(), nil
+}
+
+func (c *Client) runJSON(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, []byte, error) {
+	fullArgs := append([]string{"--json"}, args...)
+	stdout, stderr, err := c.run(ctx, dir, stdin, fullArgs...)
+	if err != nil {
+		return stdout, stderr, err
+	}
+	if ce := extractEnvelopeError(stdout); ce != nil {
+		return stdout, stderr, ce
+	}
+	return stdout, stderr, nil
 }
 
 // Contract calls `delta --json thread contract`.
@@ -434,6 +462,135 @@ func (c *Client) ThreadMerge(ctx context.Context, sourceThread, destThread strin
 		return nil, err
 	}
 	return decodeGenericOrEmpty(out)
+}
+
+// ThreadList calls `delta --json thread list [--subagents]`.
+func (c *Client) ThreadList(ctx context.Context, subagents bool) ([]ThreadListItem, error) {
+	args := []string{"thread", "list"}
+	if subagents {
+		args = append(args, "--subagents")
+	}
+	out, _, err := c.runJSON(ctx, "", nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	var res []ThreadListItem
+	if len(bytes.TrimSpace(out)) == 0 {
+		return res, nil
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &res); err != nil {
+		return nil, fmt.Errorf("decode thread list: %w", err)
+	}
+	return res, nil
+}
+
+// ThreadTree calls `delta --json thread tree [--cursor N] [thread]`.
+func (c *Client) ThreadTree(ctx context.Context, thread string, cursor int) (ThreadTreeResult, error) {
+	args := []string{"thread", "tree"}
+	if cursor > 0 {
+		args = append(args, "--cursor", strconv.Itoa(cursor))
+	}
+	if strings.TrimSpace(thread) != "" {
+		args = append(args, strings.TrimSpace(thread))
+	}
+	out, _, err := c.runJSON(ctx, "", nil, args...)
+	if err != nil {
+		return ThreadTreeResult{}, err
+	}
+	var res ThreadTreeResult
+	if err := json.Unmarshal(bytes.TrimSpace(out), &res); err != nil {
+		return ThreadTreeResult{}, fmt.Errorf("decode thread tree: %w", err)
+	}
+	return res, nil
+}
+
+// ThreadSearch calls `delta --json thread search [--local] [--subagents] [-n limit] [--similar-to thread] [-- query]`.
+func (c *Client) ThreadSearch(ctx context.Context, opts ThreadSearchOptions) (GenericResult, error) {
+	args := []string{"thread", "search"}
+	if opts.Local {
+		args = append(args, "--local")
+	}
+	if opts.Subagents {
+		args = append(args, "--subagents")
+	}
+	if opts.Limit > 0 {
+		args = append(args, "-n", strconv.Itoa(opts.Limit))
+	}
+	if s := strings.TrimSpace(opts.SimilarTo); s != "" {
+		args = append(args, "--similar-to", s)
+	}
+	if q := strings.TrimSpace(opts.Query); q != "" {
+		args = append(args, "--", q)
+	}
+	out, _, err := c.runJSON(ctx, "", nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	return decodeGeneric(out)
+}
+
+// ThreadSend calls `delta --json thread send [--from sender] <thread>` passing message via stdin.
+func (c *Client) ThreadSend(ctx context.Context, thread, message, fromThread string) (GenericResult, error) {
+	args := []string{"thread", "send"}
+	if f := strings.TrimSpace(fromThread); f != "" {
+		args = append(args, "--from", f)
+	}
+	args = append(args, strings.TrimSpace(thread))
+	out, _, err := c.runJSON(ctx, "", []byte(message), args...)
+	if err != nil {
+		return nil, err
+	}
+	return decodeGenericOrEmpty(out)
+}
+
+// ThreadArchive calls `delta --json thread archive <thread>`.
+func (c *Client) ThreadArchive(ctx context.Context, thread string) (GenericResult, error) {
+	out, _, err := c.runJSON(ctx, "", nil, "thread", "archive", strings.TrimSpace(thread))
+	if err != nil {
+		return nil, err
+	}
+	return decodeGenericOrEmpty(out)
+}
+
+// ThreadUnarchive calls `delta --json thread unarchive <thread>`.
+func (c *Client) ThreadUnarchive(ctx context.Context, thread string) (GenericResult, error) {
+	out, _, err := c.runJSON(ctx, "", nil, "thread", "unarchive", strings.TrimSpace(thread))
+	if err != nil {
+		return nil, err
+	}
+	return decodeGenericOrEmpty(out)
+}
+
+// NormalizeOpenTarget converts a bare Delta thread ID or join ID into a URL suitable for `delta open`.
+func NormalizeOpenTarget(target string) string {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return ""
+	}
+	if strings.Contains(t, "://") || strings.HasPrefix(t, "/") || strings.HasPrefix(t, ".") || strings.HasPrefix(t, "~") {
+		return t
+	}
+	if strings.HasPrefix(t, "thread_") {
+		return "https://delta.dev/join/" + t
+	}
+	return "delta://thread/" + t
+}
+
+// Open calls `delta open [target]` (without --json, which `delta open` rejects).
+func (c *Client) Open(ctx context.Context, target string) (GenericResult, error) {
+	args := []string{"open"}
+	norm := NormalizeOpenTarget(target)
+	if norm != "" {
+		args = append(args, norm)
+	}
+	if _, _, err := c.run(ctx, "", nil, args...); err != nil {
+		return nil, err
+	}
+	res := GenericResult{"ok": true}
+	if norm != "" {
+		res["target"] = norm
+	}
+	return res, nil
 }
 
 // CaptureStart calls `delta --json thread capture start`.

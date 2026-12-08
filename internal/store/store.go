@@ -26,6 +26,7 @@ const (
 	MountModeJoined   MountMode = "joined"
 	MountModeShared   MountMode = "shared"
 	MountModeIsolated MountMode = "isolated"
+	MountModeExternal MountMode = "external"
 )
 
 // SessionBinding stores persistent Delta binding and sequence state for a conversation.
@@ -42,6 +43,9 @@ type SessionBinding struct {
 	CheckoutRef          string        `json:"checkout_ref,omitempty"`
 	MountMode            MountMode     `json:"mount_mode,omitempty"`
 	MountOwner           string        `json:"mount_owner,omitempty"`
+	ExternalMount        bool          `json:"external_mount,omitempty"`
+	ExternalManagedBy    string        `json:"external_managed_by,omitempty"`
+	ExternalNodeID       string        `json:"external_node_id,omitempty"`
 	AutoUpload           bool          `json:"auto_upload,omitempty"`
 	OrganizationID       string        `json:"organization_id,omitempty"`
 	NextSequence         int64         `json:"next_sequence"`
@@ -89,6 +93,51 @@ func ResolveDataDir() string {
 		return filepath.Join(os.TempDir(), "agy-delta-data")
 	}
 	return filepath.Join(home, ".gemini", "antigravity-delta")
+}
+
+func standardDataDirs() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	return []string{
+		filepath.Clean(filepath.Join(home, ".gemini", "antigravity", "plugin_data", "delta")),
+		filepath.Clean(filepath.Join(home, ".gemini", "antigravity-cli", "plugin_data", "delta")),
+		filepath.Clean(filepath.Join(home, ".gemini", "antigravity-delta")),
+	}
+}
+
+// IsStandardDataDir reports whether dataDir is one of the standard Antigravity plugin data directories.
+// Isolated/temp directories used in tests return false so they never scan user home state.
+func IsStandardDataDir(dataDir string) bool {
+	if strings.TrimSpace(dataDir) == "" {
+		return false
+	}
+	clean := filepath.Clean(dataDir)
+	for _, dir := range standardDataDirs() {
+		if clean == dir {
+			return true
+		}
+	}
+	return false
+}
+
+// SiblingDataDirs returns other standard Antigravity plugin data directories on this machine
+// only when dataDir itself matches one of the standard locations. Custom/temp directories
+// return nil so isolated stores and unit tests never read user home state.
+func SiblingDataDirs(dataDir string) []string {
+	if !IsStandardDataDir(dataDir) {
+		return nil
+	}
+	clean := filepath.Clean(dataDir)
+	standard := standardDataDirs()
+	out := make([]string, 0, len(standard)-1)
+	for _, dir := range standard {
+		if dir != clean {
+			out = append(out, dir)
+		}
+	}
+	return out
 }
 
 // SocketPath returns a macOS-safe short Unix domain socket path (< 104 bytes) for dataDir.
@@ -200,12 +249,18 @@ func (s *Store) saveSessionLocked(sb *SessionBinding) error {
 	return atomicWriteFile(s.sessionPath(sb.ConversationID), data, 0600)
 }
 
-// ListSessions returns all persisted SessionBindings.
-func (s *Store) ListSessions() ([]*SessionBinding, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entries, err := os.ReadDir(filepath.Join(s.dataDir, "sessions"))
+// ReadSessionsFromDir reads all persisted SessionBindings from <dataDir>/sessions
+// without creating any directories. Missing directories return (nil, nil).
+func ReadSessionsFromDir(dataDir string) ([]*SessionBinding, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil, nil
+	}
+	sessionsDir := filepath.Join(dataDir, "sessions")
+	entries, err := os.ReadDir(sessionsDir)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var out []*SessionBinding
@@ -213,7 +268,7 @@ func (s *Store) ListSessions() ([]*SessionBinding, error) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(s.dataDir, "sessions", e.Name()))
+		b, err := os.ReadFile(filepath.Join(sessionsDir, e.Name()))
 		if err != nil {
 			continue
 		}
@@ -226,6 +281,13 @@ func (s *Store) ListSessions() ([]*SessionBinding, error) {
 		}
 	}
 	return out, nil
+}
+
+// ListSessions returns all persisted SessionBindings.
+func (s *Store) ListSessions() ([]*SessionBinding, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return ReadSessionsFromDir(s.dataDir)
 }
 
 // Enqueue assigns consecutive sequence numbers starting at NextSequence,

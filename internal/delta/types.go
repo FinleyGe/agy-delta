@@ -381,6 +381,48 @@ type ThreadForkResult struct {
 	Reference string `json:"reference,omitempty"`
 }
 
+// ThreadListItem represents one entry returned by `delta --json thread list`.
+type ThreadListItem struct {
+	ID             string  `json:"id"`
+	Name           string  `json:"name"`
+	Archived       bool    `json:"archived"`
+	JoinID         *string `json:"join_id"`
+	Status         *string `json:"status"`
+	CreatedAtUTC   string  `json:"created_at_utc"`
+	Index          int     `json:"index"`
+	GeneratedTitle string  `json:"generated_title"`
+	Summary        string  `json:"summary"`
+}
+
+// ThreadTreeEntry represents one node in `delta --json thread tree`.
+type ThreadTreeEntry struct {
+	ID           string `json:"id"`
+	ParentID     string `json:"parent_id"`
+	Name         string `json:"name"`
+	Kind         string `json:"kind"`
+	Archived     bool   `json:"archived"`
+	AgentSpawned bool   `json:"agent_spawned"`
+	Current      bool   `json:"current"`
+}
+
+// ThreadTreeResult represents the response from `delta --json thread tree`.
+type ThreadTreeResult struct {
+	RootID     string            `json:"root_id"`
+	RootName   string            `json:"root_name"`
+	CurrentID  *string           `json:"current_id"`
+	Threads    []ThreadTreeEntry `json:"threads"`
+	NextCursor *int              `json:"next_cursor"`
+}
+
+// ThreadSearchOptions configures `delta --json thread search`.
+type ThreadSearchOptions struct {
+	Query     string
+	Local     bool
+	Subagents bool
+	Limit     int
+	SimilarTo string
+}
+
 // GenericResult holds arbitrary JSON returned by Delta CLI commands whose schema varies across versions.
 type GenericResult map[string]any
 

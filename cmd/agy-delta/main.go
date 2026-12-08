@@ -15,7 +15,6 @@ import (
 	"github.com/finleyge/agy-delta/internal/hook"
 	"github.com/finleyge/agy-delta/internal/join"
 	"github.com/finleyge/agy-delta/internal/mcp"
-	"github.com/finleyge/agy-delta/internal/sidecar"
 	"github.com/finleyge/agy-delta/internal/store"
 )
 
@@ -43,8 +42,6 @@ func main() {
 		runDaemon()
 	case "join":
 		runJoin(args)
-	case "sidecar":
-		runSidecar(args)
 	case "doctor":
 		runDoctor()
 	default:
@@ -62,10 +59,9 @@ Usage:
 
 Commands:
   hook      Handle an Antigravity lifecycle hook event on stdin/stdout
-  mcp       Run the stdio MCP server exposing Delta & worktree tools
+  mcp       Run the stdio MCP server exposing Delta session & collaboration tools
   daemon    Run the background multiplex daemon (Unix socket IPC)
   join      Mount a shared Delta thread and launch agy inside it
-  sidecar   Run the Desktop 2.0 Sidecar HTTP UI panel
   doctor    Verify Delta CLI, contract version, agy CLI, and daemon health
   version   Print version and supported Delta contract range
 `)
@@ -138,21 +134,6 @@ func runJoin(args []string) {
 	}
 }
 
-func runSidecar(args []string) {
-	fs := flag.NewFlagSet("sidecar", flag.ExitOnError)
-	addr := fs.String("addr", "", "Listen address (default 127.0.0.1:17420 or AGY_DELTA_UI_ADDR)")
-	_ = fs.Parse(args)
-
-	selfBin, _ := os.Executable()
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-	srv := sidecar.NewServer(store.ResolveDataDir(), selfBin, nil)
-	if err := srv.Serve(ctx, *addr); err != nil {
-		fmt.Fprintf(os.Stderr, "sidecar error: %v\n", err)
-		os.Exit(1)
-	}
-}
-
 func runDoctor() {
 	fmt.Printf("agy-delta:  %s (supported Delta contract %d..%d)\n", version, delta.PluginContractMin, delta.PluginContractMax)
 	dataDir := store.ResolveDataDir()
@@ -190,8 +171,12 @@ func runDoctor() {
 	}
 
 	ipc := daemon.NewIPCClient(dataDir)
-	if ipc.Healthy(ctx) {
-		fmt.Println("daemon:     RUNNING")
+	if hr, ok := ipc.Health(ctx); ok {
+		if hr.APIVersion >= daemon.DaemonAPIVersion {
+			fmt.Printf("daemon:     RUNNING (pid=%d, api_version=%d)\n", hr.PID, hr.APIVersion)
+		} else {
+			fmt.Printf("daemon:     STALE (pid=%d, api_version=%d < %d; will auto-restart on next hook/MCP call)\n", hr.PID, hr.APIVersion, daemon.DaemonAPIVersion)
+		}
 	} else {
 		fmt.Println("daemon:     NOT RUNNING (starts automatically on first hook/MCP call)")
 	}

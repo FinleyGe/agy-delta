@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -113,4 +114,29 @@ func (c *Client) GetConversation(ctx context.Context, convID string) (*Conversat
 		}
 	}
 	return &conv, nil
+}
+
+// DiscoverTranscriptPath locates an existing transcript JSONL file for convID across
+// Antigravity Desktop and CLI brain directories.
+func DiscoverTranscriptPath(convID string) string {
+	id := strings.TrimSpace(convID)
+	if id == "" || strings.ContainsAny(id, `/\`) || id == "." || id == ".." {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	candidates := []string{
+		filepath.Join(home, ".gemini", "antigravity", "brain", id, ".system_generated", "logs", "transcript_full.jsonl"),
+		filepath.Join(home, ".gemini", "antigravity", "brain", id, ".system_generated", "logs", "transcript.jsonl"),
+		filepath.Join(home, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs", "transcript_full.jsonl"),
+		filepath.Join(home, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs", "transcript.jsonl"),
+	}
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	return ""
 }

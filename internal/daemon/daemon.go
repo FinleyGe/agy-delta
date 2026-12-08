@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 	"github.com/finleyge/agy-delta/internal/transcript"
 )
 
-// Daemon multiplexes Delta recording, watching, mounting, and worktree operations across
+// Daemon multiplexes Delta recording, watching, and session lifecycle operations across
 // all active Antigravity CLI and Desktop conversations.
 type Daemon struct {
 	ctx    context.Context
@@ -35,9 +36,6 @@ type Daemon struct {
 
 	mu       sync.Mutex
 	sessions map[string]*SessionRuntime
-
-	sseMu   sync.Mutex
-	sseSubs map[chan []byte]struct{}
 }
 
 // Config configures a Daemon instance.
@@ -92,7 +90,6 @@ func New(cfg Config) (*Daemon, error) {
 		contractErr: contractErr,
 		idleTTL:     ttl,
 		sessions:    make(map[string]*SessionRuntime),
-		sseSubs:     make(map[chan []byte]struct{}),
 	}
 	return d, nil
 }
@@ -115,10 +112,13 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	_ = os.Chmod(d.socketPath, 0600)
 
 	pidPath := filepath.Join(d.store.DataDir(), "daemon.pid")
-	_ = os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0600)
+	myPID := os.Getpid()
+	_ = os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", myPID)), 0600)
 	defer func() {
-		_ = os.Remove(pidPath)
-		_ = os.Remove(d.socketPath)
+		if ReadPIDFile(pidPath) == myPID {
+			_ = os.Remove(pidPath)
+			_ = os.Remove(d.socketPath)
+		}
 	}()
 
 	srv := &http.Server{Handler: d.Handler()}
@@ -245,14 +245,25 @@ func (d *Daemon) getOrStartRuntime(sb *store.SessionBinding) *SessionRuntime {
 	return sr
 }
 
+func (d *Daemon) removeRuntime(convID string, sr *SessionRuntime) {
+	d.mu.Lock()
+	if d.sessions[convID] == sr {
+		delete(d.sessions, convID)
+	}
+	d.mu.Unlock()
+}
+
 // Handler returns the HTTP mux exposing all daemon IPC routes.
 func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pid": os.Getpid()})
+		writeJSON(w, http.StatusOK, HealthResponse{
+			OK:         true,
+			PID:        os.Getpid(),
+			APIVersion: DaemonAPIVersion,
+		})
 	})
 	mux.HandleFunc("/api/state", d.handleState)
-	mux.HandleFunc("/api/events", d.handleSSE)
 	mux.HandleFunc("/api/hook", d.handleHook)
 
 	mux.HandleFunc("/api/status", d.handleStatus)
@@ -267,21 +278,8 @@ func (d *Daemon) Handler() http.Handler {
 
 	mux.HandleFunc("/api/auth/status", d.handleAuthStatus)
 	mux.HandleFunc("/api/org/list", d.handleOrgList)
-	mux.HandleFunc("/api/org/current", d.handleOrgCurrent)
 	mux.HandleFunc("/api/org/switch", d.handleOrgSwitch)
-	mux.HandleFunc("/api/org/invite", d.handleOrgInvite)
 
-	mux.HandleFunc("/api/worktree/list", d.handleWorktreeList)
-	mux.HandleFunc("/api/worktree/create", d.handleWorktreeCreate)
-	mux.HandleFunc("/api/worktree/attach", d.handleWorktreeAttach)
-	mux.HandleFunc("/api/worktree/detach", d.handleWorktreeDetach)
-	mux.HandleFunc("/api/worktree/mount", d.handleWorktreeMount)
-	mux.HandleFunc("/api/worktree/diff", d.handleWorktreeDiff)
-	mux.HandleFunc("/api/worktree/merge", d.handleWorktreeMerge)
-	mux.HandleFunc("/api/worktree/separate", d.handleWorktreeSeparate)
-	mux.HandleFunc("/api/worktree/add", d.handleAddFiles)
-
-	mux.HandleFunc("/api/thread/merge", d.handleThreadMerge)
 	mux.HandleFunc("/api/thread/fork", d.handleThreadFork)
 	mux.HandleFunc("/api/thread/discard", d.handleThreadDiscard)
 	return mux
@@ -314,58 +312,6 @@ func (d *Daemon) stateSnapshot() StateSnapshot {
 
 func (d *Daemon) handleState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, d.stateSnapshot())
-}
-
-func (d *Daemon) handleSSE(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("streaming unsupported"))
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	ch := make(chan []byte, 32)
-	d.sseMu.Lock()
-	d.sseSubs[ch] = struct{}{}
-	d.sseMu.Unlock()
-	defer func() {
-		d.sseMu.Lock()
-		delete(d.sseSubs, ch)
-		d.sseMu.Unlock()
-	}()
-
-	_, _ = fmt.Fprintf(w, "event: connected\ndata: {\"ok\":true}\n\n")
-	flusher.Flush()
-
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-d.ctx.Done():
-			return
-		case msg := <-ch:
-			_, _ = w.Write(msg)
-			flusher.Flush()
-		}
-	}
-}
-
-func (d *Daemon) broadcast(eventName string, payload any) {
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-	msg := []byte(fmt.Sprintf("event: %s\ndata: %s\n\n", eventName, b))
-	d.sseMu.Lock()
-	for ch := range d.sseSubs {
-		select {
-		case ch <- msg:
-		default:
-		}
-	}
-	d.sseMu.Unlock()
 }
 
 func (d *Daemon) handleHook(w http.ResponseWriter, r *http.Request) {
@@ -446,6 +392,9 @@ func (d *Daemon) processHook(ctx context.Context, p HookPayload) HookResponse {
 
 	case "PreToolUse":
 		sr := d.getRuntime(p.ConversationID)
+		if sr == nil && p.ExternalManagedMount && strings.TrimSpace(p.ExternalThreadID) != "" {
+			sr = d.ensureSessionFromDiskOrAuto(ctx, p, cwd)
+		}
 		if sr == nil {
 			return HookResponse{Decision: "allow"}
 		}
@@ -475,6 +424,9 @@ func (d *Daemon) processHook(ctx context.Context, p HookPayload) HookResponse {
 
 	case "PostToolUse":
 		sr := d.getRuntime(p.ConversationID)
+		if sr == nil && p.ExternalManagedMount && strings.TrimSpace(p.ExternalThreadID) != "" {
+			sr = d.ensureSessionFromDiskOrAuto(ctx, p, cwd)
+		}
 		if sr == nil {
 			return HookResponse{}
 		}
@@ -495,6 +447,9 @@ func (d *Daemon) processHook(ctx context.Context, p HookPayload) HookResponse {
 
 	case "PostInvocation":
 		sr := d.getRuntime(p.ConversationID)
+		if sr == nil && p.ExternalManagedMount && strings.TrimSpace(p.ExternalThreadID) != "" {
+			sr = d.ensureSessionFromDiskOrAuto(ctx, p, cwd)
+		}
 		if sr == nil {
 			return HookResponse{}
 		}
@@ -516,10 +471,26 @@ func (d *Daemon) processHook(ctx context.Context, p HookPayload) HookResponse {
 
 	case "Stop":
 		sr := d.getRuntime(p.ConversationID)
+		if sr == nil && p.ExternalManagedMount && strings.TrimSpace(p.ExternalThreadID) != "" {
+			sr = d.ensureSessionFromDiskOrAuto(ctx, p, cwd)
+		}
 		if sr == nil {
 			return HookResponse{}
 		}
 		sr.SyncTranscript(p.TranscriptPath, true)
+		return HookResponse{}
+
+	case "SessionEnd":
+		sr := d.getRuntime(p.ConversationID)
+		if sr == nil {
+			return HookResponse{}
+		}
+		sr.SyncTranscript(p.TranscriptPath, true)
+		fctx, fcancel := context.WithTimeout(ctx, 2*time.Second)
+		sr.FlushNow(fctx)
+		fcancel()
+		d.removeRuntime(p.ConversationID, sr)
+		sr.Stop()
 		return HookResponse{}
 	}
 
@@ -528,15 +499,72 @@ func (d *Daemon) processHook(ctx context.Context, p HookPayload) HookResponse {
 
 func (d *Daemon) onSessionStart(ctx context.Context, p HookPayload, cwd string) HookResponse {
 	if existing, _ := d.store.GetSession(p.ConversationID); existing != nil {
+		changed := false
 		if p.CallerPID > 0 && existing.OwnerPID == 0 {
 			existing.OwnerPID = p.CallerPID
+			changed = true
+		}
+		if p.TranscriptPath != "" && existing.TranscriptPath == "" {
+			existing.TranscriptPath = p.TranscriptPath
+			changed = true
+		}
+		if changed {
 			_ = d.store.SaveSession(existing)
 		}
 		d.getOrStartRuntime(existing)
 		return HookResponse{}
 	}
 
-	// 1. Check if cwd matches a PendingJoin prepared by `agy-delta join` or `delta_join_prepare`.
+	// 1. Check if this conversation is a subagent whose parent is already bound to Delta.
+	if d.tryBindSubagent(ctx, p, cwd) != nil {
+		return HookResponse{}
+	}
+
+	// 2. Check delta-mux Attach Mode (external managed mount & pre-created thread).
+	if sr, bound := d.tryBindExternal(ctx, p, cwd); sr != nil {
+		if !bound {
+			return HookResponse{}
+		}
+		deadline := time.Now().Add(800 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			sr.mu.Lock()
+			done := sr.view.SnapshotDone
+			sr.mu.Unlock()
+			if done {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		var steps []InjectStep
+		for _, row := range sr.DrainRemoteContext() {
+			var meta map[string]any
+			if row.UserMarkdown != "" {
+				meta = map[string]any{"user_markdown": row.UserMarkdown}
+			}
+			steps = append(steps, InjectStep{
+				SystemMessage: &InjectSystemMessage{
+					SystemMessage: row.Text,
+					Metadata:      meta,
+				},
+			})
+		}
+		if len(steps) == 0 {
+			sr.mu.Lock()
+			threadID := sr.binding.ThreadID
+			dir := sr.binding.CheckoutDir
+			managedBy := sr.binding.ExternalManagedBy
+			sr.mu.Unlock()
+			steps = append(steps, InjectStep{
+				SystemMessage: &InjectSystemMessage{
+					SystemMessage: fmt.Sprintf("[Delta] Attached to thread %s (external mount managed by %s at %s). Use `delta_read_history` if you need earlier messages.", threadID, managedBy, dir),
+					Metadata:      map[string]any{"user_markdown": fmt.Sprintf("**Delta:** Attached to `%s` (`%s`)", threadID, managedBy)},
+				},
+			})
+		}
+		return HookResponse{InjectSteps: steps}
+	}
+
+	// 3. Check if cwd matches a PendingJoin prepared by `agy-delta join` or `delta_join_prepare`.
 	if cwd != "" {
 		if pj, err := d.store.MatchPendingJoin(cwd, p.ConversationID); err == nil && pj != nil {
 			sb := &store.SessionBinding{
@@ -604,12 +632,7 @@ func (d *Daemon) onSessionStart(ctx context.Context, p HookPayload, cwd string) 
 		}
 	}
 
-	// 2. Check if this conversation is a subagent whose parent is already bound to Delta.
-	if d.tryBindSubagent(ctx, p, cwd) != nil {
-		return HookResponse{}
-	}
-
-	// 3. Check repository `.delta/settings.json` auto-sync policy.
+	// 4. Check repository `.delta/settings.json` auto-sync policy.
 	_ = d.tryAutoSyncRepo(ctx, p, cwd)
 	return HookResponse{}
 }
@@ -624,7 +647,72 @@ func (d *Daemon) ensureSessionFromDiskOrAuto(ctx context.Context, p HookPayload,
 	if sr := d.tryBindSubagent(ctx, p, cwd); sr != nil {
 		return sr
 	}
+	if sr, _ := d.tryBindExternal(ctx, p, cwd); sr != nil {
+		return sr
+	}
 	return d.tryAutoSyncRepo(ctx, p, cwd)
+}
+
+func (d *Daemon) tryBindExternal(ctx context.Context, p HookPayload, cwd string) (*SessionRuntime, bool) {
+	threadID := strings.TrimSpace(p.ExternalThreadID)
+	if !p.ExternalManagedMount || threadID == "" {
+		return nil, false
+	}
+	if existing, _ := d.store.GetSession(p.ConversationID); existing != nil {
+		changed := false
+		if p.CallerPID > 0 && existing.OwnerPID == 0 {
+			existing.OwnerPID = p.CallerPID
+			changed = true
+		}
+		if p.TranscriptPath != "" && existing.TranscriptPath == "" {
+			existing.TranscriptPath = p.TranscriptPath
+			changed = true
+		}
+		if changed {
+			_ = d.store.SaveSession(existing)
+		}
+		return d.getOrStartRuntime(existing), false
+	}
+
+	dir := strings.TrimSpace(p.ExternalMountDir)
+	if dir == "" {
+		dir = cwd
+	}
+	sb := &store.SessionBinding{
+		ConversationID:    p.ConversationID,
+		Source:            delta.SourceID,
+		ExternalID:        p.ConversationID,
+		ThreadID:          threadID,
+		ThreadReference:   threadID,
+		CheckoutDir:       dir,
+		CheckoutRef:       strings.TrimSpace(p.ExternalWorktreeRef),
+		MountMode:         store.MountModeExternal,
+		ExternalMount:     true,
+		ExternalManagedBy: "delta-mux",
+		ExternalNodeID:    strings.TrimSpace(p.ExternalNodeID),
+		NextSequence:      1,
+		LastStepIndex:     -1,
+		OwnerPID:          p.CallerPID,
+		TranscriptPath:    p.TranscriptPath,
+		LastActivityAt:    time.Now().UTC(),
+	}
+	if d.deltaClient != nil {
+		sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
+		if st, err := d.deltaClient.ThreadStatus(sctx, threadID, delta.SourceID, p.ConversationID); err == nil {
+			if st.Producer != nil && st.Producer.NextSequence > 1 {
+				sb.NextSequence = st.Producer.NextSequence
+			}
+			if st.URL != nil && *st.URL != "" {
+				sb.ShareURL = *st.URL
+			}
+			if st.Visibility != nil && *st.Visibility != "" {
+				sb.Visibility = *st.Visibility
+			}
+		}
+		scancel()
+	}
+	_ = d.store.SaveSession(sb)
+	return d.getOrStartRuntime(sb), true
 }
 
 func (d *Daemon) tryBindSubagent(ctx context.Context, p HookPayload, cwd string) *SessionRuntime {
@@ -661,8 +749,14 @@ func (d *Daemon) tryBindSubagent(ctx context.Context, p HookPayload, cwd string)
 		ref = res.ThreadID
 	}
 	mountMode := store.MountModeShared
+	externalMount := false
+	externalManagedBy := ""
 	if isolated {
 		mountMode = store.MountModeIsolated
+	} else if parentSess.ExternalMount {
+		mountMode = store.MountModeExternal
+		externalMount = true
+		externalManagedBy = parentSess.ExternalManagedBy
 	}
 	sb := &store.SessionBinding{
 		ConversationID:       p.ConversationID,
@@ -673,6 +767,8 @@ func (d *Daemon) tryBindSubagent(ctx context.Context, p HookPayload, cwd string)
 		ThreadReference:      ref,
 		CheckoutDir:          cwd,
 		MountMode:            mountMode,
+		ExternalMount:        externalMount,
+		ExternalManagedBy:    externalManagedBy,
 		NextSequence:         1,
 		LastStepIndex:        -1,
 		OwnerPID:             p.CallerPID,
@@ -691,21 +787,30 @@ func (d *Daemon) tryAutoSyncRepo(ctx context.Context, p HookPayload, cwd string)
 	if err != nil {
 		return nil
 	}
-	cfg, err := policy.Load(gitRoot)
-	if err != nil || cfg == nil || cfg.Threads.Mode == policy.ModeManual {
-		return nil
+	var vis, orgID string
+	if p.AutoBindVisibility == "private" || p.AutoBindVisibility == "organization" {
+		vis = p.AutoBindVisibility
+		if cfg, cErr := policy.Load(gitRoot); cErr == nil && cfg != nil {
+			orgID = cfg.Threads.Organization
+		}
+	} else {
+		cfg, err := policy.Load(gitRoot)
+		if err != nil || cfg == nil || cfg.Threads.Mode == policy.ModeManual {
+			return nil
+		}
+		vis = string(cfg.Threads.Mode)
+		orgID = cfg.Threads.Organization
 	}
-	vis := string(cfg.Threads.Mode)
 	res, err := d.deltaClient.ThreadCreate(ctx, delta.ThreadCreateOptions{
 		Source:       delta.SourceID,
 		ExternalID:   p.ConversationID,
-		Organization: cfg.Threads.Organization,
+		Organization: orgID,
 		Visibility:   vis,
 	})
 	if err != nil {
 		return nil
 	}
-	wt, err := d.deltaClient.WorktreeCreate(ctx, gitRoot, "", cfg.Threads.Organization)
+	wt, err := d.deltaClient.WorktreeCreate(ctx, gitRoot, "", orgID)
 	if err != nil {
 		return nil
 	}
@@ -728,7 +833,7 @@ func (d *Daemon) tryAutoSyncRepo(ctx context.Context, p HookPayload, cwd string)
 		CheckoutRef:     wt.Reference,
 		MountMode:       store.MountModeExisting,
 		AutoUpload:      true,
-		OrganizationID:  cfg.Threads.Organization,
+		OrganizationID:  orgID,
 		NextSequence:    1,
 		LastStepIndex:   -1,
 		OwnerPID:        p.CallerPID,
@@ -759,18 +864,26 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"bound":         true,
-			"summary":       sum,
-			"thread_status": liveStatus,
-			"state":         snap,
+			"bound":          true,
+			"external_mount": sum.ExternalMount,
+			"managed_by":     sum.ManagedBy,
+			"summary":        sum,
+			"thread_status":  liveStatus,
+			"state":          snap,
 		})
 		return
 	}
 	if sb, _ := d.store.GetSession(req.ConversationID); sb != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"bound":   true,
-			"summary": SessionSummary{Binding: sb},
-			"state":   snap,
+			"bound":          true,
+			"external_mount": sb.ExternalMount,
+			"managed_by":     sb.ExternalManagedBy,
+			"summary": SessionSummary{
+				Binding:       sb,
+				ExternalMount: sb.ExternalMount,
+				ManagedBy:     sb.ExternalManagedBy,
+			},
+			"state": snap,
 		})
 		return
 	}
@@ -782,18 +895,30 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleShare(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found: %s", d.contractErr))
-		return
-	}
 	var req ShareRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if req.ConversationID == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("conversation_id is required"))
+	sb, statusCode, err := d.bindAndShareSession(r.Context(), req)
+	if err != nil {
+		writeErr(w, statusCode, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"thread_id":  sb.ThreadID,
+		"share_url":  sb.ShareURL,
+		"visibility": sb.Visibility,
+		"checkout":   sb.CheckoutDir,
+	})
+}
+
+func (d *Daemon) bindAndShareSession(ctx context.Context, req ShareRequest) (*store.SessionBinding, int, error) {
+	if d.deltaClient == nil {
+		return nil, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found: %s", d.contractErr)
+	}
+	if req.ConversationID == "" {
+		return nil, http.StatusBadRequest, fmt.Errorf("conversation_id is required")
 	}
 	if req.Visibility == "" {
 		if len(req.Emails) > 0 {
@@ -811,10 +936,9 @@ func (d *Daemon) handleShare(w http.ResponseWriter, r *http.Request) {
 
 	if sb == nil {
 		if gitRoot == "" {
-			writeErr(w, http.StatusBadRequest, fmt.Errorf("sharing requires a Git checkout directory (cwd=%q)", req.Cwd))
-			return
+			return nil, http.StatusBadRequest, fmt.Errorf("sharing requires a Git checkout directory (cwd=%q)", req.Cwd)
 		}
-		created, err := d.deltaClient.ThreadCreate(r.Context(), delta.ThreadCreateOptions{
+		created, err := d.deltaClient.ThreadCreate(ctx, delta.ThreadCreateOptions{
 			Source:       delta.SourceID,
 			ExternalID:   req.ConversationID,
 			Organization: req.OrganizationID,
@@ -822,21 +946,21 @@ func (d *Daemon) handleShare(w http.ResponseWriter, r *http.Request) {
 			Title:        req.Title,
 		})
 		if err != nil {
-			writeErr(w, http.StatusBadGateway, err)
-			return
+			return nil, http.StatusBadGateway, err
 		}
-		wt, err := d.deltaClient.WorktreeCreate(r.Context(), gitRoot, "", req.OrganizationID)
+		wt, err := d.deltaClient.WorktreeCreate(ctx, gitRoot, "", req.OrganizationID)
 		if err != nil {
-			writeErr(w, http.StatusBadGateway, err)
-			return
+			return nil, http.StatusBadGateway, err
 		}
-		if _, err := d.deltaClient.WorktreeAttach(r.Context(), wt.Reference, created.ThreadID); err != nil {
-			writeErr(w, http.StatusBadGateway, err)
-			return
+		if _, err := d.deltaClient.WorktreeAttach(ctx, wt.Reference, created.ThreadID); err != nil {
+			return nil, http.StatusBadGateway, err
 		}
 		var shareURL string
 		if created.URL != nil {
 			shareURL = *created.URL
+		}
+		if req.TranscriptPath == "" && store.IsStandardDataDir(d.store.DataDir()) {
+			req.TranscriptPath = agy.DiscoverTranscriptPath(req.ConversationID)
 		}
 		sb = &store.SessionBinding{
 			ConversationID:  req.ConversationID,
@@ -855,17 +979,15 @@ func (d *Daemon) handleShare(w http.ResponseWriter, r *http.Request) {
 			LastActivityAt:  time.Now().UTC(),
 		}
 		if err := d.store.SaveSession(sb); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
+			return nil, http.StatusInternalServerError, err
 		}
 	}
 
 	// Share or invite BEFORE appending updates per Delta plugin contract.
 	if len(req.Emails) > 0 {
-		inv, err := d.deltaClient.ThreadInvite(r.Context(), sb.ThreadID, req.Emails)
+		inv, err := d.deltaClient.ThreadInvite(ctx, sb.ThreadID, req.Emails)
 		if err != nil {
-			writeErr(w, http.StatusBadGateway, err)
-			return
+			return nil, http.StatusBadGateway, err
 		}
 		if inv.URL != nil && *inv.URL != "" {
 			sb.ShareURL = *inv.URL
@@ -874,10 +996,9 @@ func (d *Daemon) handleShare(w http.ResponseWriter, r *http.Request) {
 			sb.Visibility = "private"
 		}
 	} else if req.Visibility == "organization" {
-		sh, err := d.deltaClient.ThreadShare(r.Context(), sb.ThreadID, "organization")
+		sh, err := d.deltaClient.ThreadShare(ctx, sb.ThreadID, "organization")
 		if err != nil {
-			writeErr(w, http.StatusBadGateway, err)
-			return
+			return nil, http.StatusBadGateway, err
 		}
 		sb.Visibility = "organization"
 		if sh.URL != nil && *sh.URL != "" {
@@ -888,7 +1009,7 @@ func (d *Daemon) handleShare(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Fetch fresh status to capture canonical URL.
-	if st, err := d.deltaClient.ThreadStatus(r.Context(), sb.ThreadID, sb.Source, sb.ExternalID); err == nil {
+	if st, err := d.deltaClient.ThreadStatus(ctx, sb.ThreadID, sb.Source, sb.ExternalID); err == nil {
 		if st.URL != nil && *st.URL != "" {
 			sb.ShareURL = *st.URL
 		}
@@ -915,13 +1036,7 @@ func (d *Daemon) handleShare(w http.ResponseWriter, r *http.Request) {
 	sr := d.getOrStartRuntime(sb)
 	_ = sr.ensureMount()
 	sr.triggerFlush()
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"thread_id":  sb.ThreadID,
-		"share_url":  sb.ShareURL,
-		"visibility": sb.Visibility,
-		"checkout":   sb.CheckoutDir,
-	})
+	return sb, http.StatusOK, nil
 }
 
 func (d *Daemon) handleUnshare(w http.ResponseWriter, r *http.Request) {
@@ -1174,19 +1289,6 @@ func (d *Daemon) handleOrgList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (d *Daemon) handleOrgCurrent(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
-		return
-	}
-	res, err := d.deltaClient.OrgCurrent(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
 func (d *Daemon) handleOrgSwitch(w http.ResponseWriter, r *http.Request) {
 	if d.deltaClient == nil {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
@@ -1200,265 +1302,6 @@ func (d *Daemon) handleOrgSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := d.deltaClient.OrgSwitch(r.Context(), req.OrganizationID)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) handleOrgInvite(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
-		return
-	}
-	var req struct {
-		Emails []string `json:"emails"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Emails) == 0 {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("emails is required"))
-		return
-	}
-	res, err := d.deltaClient.OrgInvite(r.Context(), req.Emails)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) handleWorktreeList(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
-		return
-	}
-	var req struct {
-		ConversationID string `json:"conversation_id,omitempty"`
-		Thread         string `json:"thread,omitempty"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	thread := req.Thread
-	if thread == "" && req.ConversationID != "" {
-		if sb, _ := d.store.GetSession(req.ConversationID); sb != nil {
-			thread = sb.ThreadID
-		}
-	}
-	res, err := d.deltaClient.WorktreeList(r.Context(), thread)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) handleWorktreeCreate(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
-		return
-	}
-	var req struct {
-		RepoDir        string `json:"repo_dir"`
-		Revision       string `json:"revision,omitempty"`
-		OrganizationID string `json:"organization_id,omitempty"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RepoDir == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("repo_dir is required"))
-		return
-	}
-	res, err := d.deltaClient.WorktreeCreate(r.Context(), req.RepoDir, req.Revision, req.OrganizationID)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) handleWorktreeAttach(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
-		return
-	}
-	var req struct {
-		ConversationID string `json:"conversation_id,omitempty"`
-		Thread         string `json:"thread,omitempty"`
-		Reference      string `json:"reference"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Reference == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("reference is required"))
-		return
-	}
-	thread, _, err := d.resolveThread(req.ConversationID, req.Thread)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	res, err := d.deltaClient.WorktreeAttach(r.Context(), req.Reference, thread)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) handleWorktreeDetach(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
-		return
-	}
-	var req struct {
-		ConversationID string `json:"conversation_id,omitempty"`
-		Thread         string `json:"thread,omitempty"`
-		Reference      string `json:"reference"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Reference == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("reference is required"))
-		return
-	}
-	thread, _, err := d.resolveThread(req.ConversationID, req.Thread)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	res, err := d.deltaClient.WorktreeDetach(r.Context(), req.Reference, thread)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) handleWorktreeMount(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
-		return
-	}
-	var req struct {
-		Reference string `json:"reference"`
-		Directory string `json:"directory"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Reference == "" || req.Directory == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("reference and directory are required"))
-		return
-	}
-	mctx, mcancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer mcancel()
-	mp, err := d.deltaClient.StartWorktreeMountExisting(mctx, req.Reference, req.Directory)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	go func() {
-		<-d.ctx.Done()
-		_ = mp.Stop(5 * time.Second)
-	}()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"reference": req.Reference,
-		"directory": req.Directory,
-		"ready":     mp.RawReadyLine(),
-	})
-}
-
-func (d *Daemon) handleWorktreeDiff(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
-		return
-	}
-	var req struct {
-		WorktreeRef    string `json:"worktree_ref"`
-		MergeSourceRef string `json:"merge_source_ref"`
-		Version        string `json:"version,omitempty"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.WorktreeRef == "" || req.MergeSourceRef == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("worktree_ref and merge_source_ref are required"))
-		return
-	}
-	res, err := d.deltaClient.WorktreeDiff(r.Context(), req.WorktreeRef, req.MergeSourceRef, req.Version)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) handleWorktreeMerge(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
-		return
-	}
-	var req struct {
-		SourceRef string `json:"source_ref"`
-		DestRef   string `json:"dest_ref"`
-		Version   string `json:"version,omitempty"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SourceRef == "" || req.DestRef == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("source_ref and dest_ref are required"))
-		return
-	}
-	res, err := d.deltaClient.WorktreeMerge(r.Context(), req.SourceRef, req.DestRef, req.Version)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) handleWorktreeSeparate(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
-		return
-	}
-	var req struct {
-		Directory string `json:"directory"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Directory == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("directory is required"))
-		return
-	}
-	res, err := d.deltaClient.WorktreeSeparate(r.Context(), req.Directory)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) handleAddFiles(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
-		return
-	}
-	var req struct {
-		WorkDir string   `json:"work_dir"`
-		Paths   []string `json:"paths"`
-		Force   bool     `json:"force"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Paths) == 0 {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("paths is required"))
-		return
-	}
-	res, err := d.deltaClient.AddFiles(r.Context(), req.WorkDir, req.Paths, req.Force)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) handleThreadMerge(w http.ResponseWriter, r *http.Request) {
-	if d.deltaClient == nil {
-		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("delta binary not found"))
-		return
-	}
-	var req struct {
-		SourceThread string `json:"source_thread"`
-		DestThread   string `json:"dest_thread"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SourceThread == "" || req.DestThread == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("source_thread and dest_thread are required"))
-		return
-	}
-	res, err := d.deltaClient.ThreadMerge(r.Context(), req.SourceThread, req.DestThread)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return

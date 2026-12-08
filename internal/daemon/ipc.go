@@ -49,7 +49,15 @@ type HookPayload struct {
 	ContinuationActive    bool             `json:"continuationActive,omitempty"`
 
 	// Injected by `agy-delta hook` so daemon can track CLI process liveness.
-	CallerPID int `json:"callerPid,omitempty"`
+	CallerPID          int    `json:"callerPid,omitempty"`
+	AutoBindVisibility string `json:"autoBindVisibility,omitempty"`
+
+	// External mount attach-mode metadata injected by `agy-delta hook` when running inside delta-mux.
+	ExternalThreadID     string `json:"externalThreadId,omitempty"`
+	ExternalWorktreeRef  string `json:"externalWorktreeRef,omitempty"`
+	ExternalMountDir     string `json:"externalMountDir,omitempty"`
+	ExternalNodeID       string `json:"externalNodeId,omitempty"`
+	ExternalManagedMount bool   `json:"externalManagedMount,omitempty"`
 }
 
 // InjectSystemMessage is the nested systemMessage shape required by Antigravity hooks.
@@ -80,13 +88,15 @@ type HookResponse struct {
 
 // SessionSummary provides a live status snapshot for UI/MCP/doctor consumers.
 type SessionSummary struct {
-	Binding      *store.SessionBinding `json:"binding"`
-	PendingCount int                   `json:"pending_count"`
-	Watching     bool                  `json:"watching"`
-	Mounted      bool                  `json:"mounted"`
-	Presence     []delta.ThreadUser    `json:"presence,omitempty"`
-	Worktrees    []delta.WatchWorktree `json:"worktrees,omitempty"`
-	Children     []delta.WatchChild    `json:"children,omitempty"`
+	Binding       *store.SessionBinding `json:"binding"`
+	PendingCount  int                   `json:"pending_count"`
+	Watching      bool                  `json:"watching"`
+	Mounted       bool                  `json:"mounted"`
+	ExternalMount bool                  `json:"external_mount,omitempty"`
+	ManagedBy     string                `json:"managed_by,omitempty"`
+	Presence      []delta.ThreadUser    `json:"presence,omitempty"`
+	Worktrees     []delta.WatchWorktree `json:"worktrees,omitempty"`
+	Children      []delta.WatchChild    `json:"children,omitempty"`
 }
 
 // StateSnapshot is returned by GET /api/state.
@@ -124,6 +134,17 @@ type SetupRequest struct {
 	OrganizationID string `json:"organization_id,omitempty"`
 }
 
+// DaemonAPIVersion is bumped whenever daemon IPC routes or payload contracts change.
+// Clients automatically replace a running daemon reporting a lower api_version.
+const DaemonAPIVersion = 8
+
+// HealthResponse is returned by GET /health on the daemon Unix socket.
+type HealthResponse struct {
+	OK         bool `json:"ok"`
+	PID        int  `json:"pid"`
+	APIVersion int  `json:"api_version"`
+}
+
 // IPCClient communicates with the running daemon over its Unix domain socket.
 type IPCClient struct {
 	SocketPath string
@@ -148,14 +169,14 @@ func NewIPCClient(dataDir string) *IPCClient {
 		DataDir:    dataDir,
 		HTTP: &http.Client{
 			Transport: tr,
-			Timeout:   15 * time.Second,
+			Timeout:   60 * time.Second,
 		},
 	}
 }
 
-// EnsureDaemon connects to /health, starting a detached `agy-delta daemon` if needed.
+// EnsureDaemon connects to /health, starting or replacing a detached `agy-delta daemon` if needed.
 func (c *IPCClient) EnsureDaemon(ctx context.Context, selfBin string) error {
-	if c.Healthy(ctx) {
+	if hr, ok := c.Health(ctx); isCompatibleHealth(hr, ok) {
 		return nil
 	}
 	if selfBin == "" {
@@ -179,9 +200,14 @@ func (c *IPCClient) EnsureDaemon(ctx context.Context, selfBin string) error {
 		}()
 	}
 
-	// Re-check after acquiring lock in case a sibling hook just started it.
-	if c.Healthy(ctx) {
+	// Re-check after acquiring lock in case a sibling hook or MCP process just started/upgraded it.
+	hr, ok := c.Health(ctx)
+	if isCompatibleHealth(hr, ok) {
 		return nil
+	}
+	if ok && hr.PID > 0 && hr.PID != os.Getpid() {
+		// Stale daemon with an older APIVersion; gracefully replace it before spawning the new one.
+		stopStaleDaemon(ctx, hr.PID)
 	}
 
 	logPath := filepath.Join(c.DataDir, "daemon.log")
@@ -191,7 +217,7 @@ func (c *IPCClient) EnsureDaemon(ctx context.Context, selfBin string) error {
 	}
 
 	cmd := exec.Command(selfBin, "daemon")
-	cmd.Env = append(os.Environ(), "AGY_DELTA_DATA_DIR="+c.DataDir)
+	cmd.Env = append(cleanDaemonEnv(os.Environ()), "AGY_DELTA_DATA_DIR="+c.DataDir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if logFile != nil {
 		cmd.Stdout = logFile
@@ -211,7 +237,7 @@ func (c *IPCClient) EnsureDaemon(ctx context.Context, selfBin string) error {
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if c.Healthy(ctx) {
+		if hr, ok := c.Health(ctx); isCompatibleHealth(hr, ok) {
 			return nil
 		}
 		select {
@@ -220,25 +246,87 @@ func (c *IPCClient) EnsureDaemon(ctx context.Context, selfBin string) error {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	return fmt.Errorf("daemon did not become healthy on %s within 3s (see %s)", c.SocketPath, logPath)
+	return fmt.Errorf("daemon did not become healthy (api_version >= %d) on %s within 3s (see %s)", DaemonAPIVersion, c.SocketPath, logPath)
 }
 
-// Healthy checks GET /health on the daemon Unix socket.
-func (c *IPCClient) Healthy(ctx context.Context) bool {
+func isCompatibleHealth(hr HealthResponse, ok bool) bool {
+	return ok && hr.OK && hr.APIVersion >= DaemonAPIVersion
+}
+
+// cleanDaemonEnv strips per-thread Delta agent and delta-mux tab env vars so the shared
+// background daemon never inherits session-scoped environment from whichever shell spawned it.
+func cleanDaemonEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		if strings.HasPrefix(kv, "DELTA_CURRENT_THREAD_ID=") ||
+			strings.HasPrefix(kv, "DELTA_CLI_INTEGRATION=") ||
+			strings.HasPrefix(kv, "DELTA_THREAD_TITLE=") ||
+			strings.HasPrefix(kv, "WT_THREAD_ID=") ||
+			strings.HasPrefix(kv, "WT_WORKTREE_REF=") ||
+			strings.HasPrefix(kv, "WT_DIR=") ||
+			strings.HasPrefix(kv, "DELTA_MUX_NODE_ID=") ||
+			strings.HasPrefix(kv, "DELTA_MUX_MANAGED_MOUNT=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func stopStaleDaemon(ctx context.Context, pid int) {
+	if pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	_ = syscall.Kill(pid, syscall.SIGTERM)
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !IsPIDAlive(pid) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if IsPIDAlive(pid) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		killDeadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(killDeadline) && IsPIDAlive(pid) {
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+}
+
+// Health queries GET /health on the daemon Unix socket and decodes its metadata.
+func (c *IPCClient) Health(ctx context.Context) (HealthResponse, bool) {
 	hc := &http.Client{
 		Transport: c.HTTP.Transport,
 		Timeout:   500 * time.Millisecond,
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/health", nil)
 	if err != nil {
-		return false
+		return HealthResponse{}, false
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return false
+		return HealthResponse{}, false
 	}
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return HealthResponse{}, false
+	}
+	var hr HealthResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&hr); err != nil {
+		return HealthResponse{}, false
+	}
+	return hr, hr.OK
+}
+
+// Healthy checks GET /health on the daemon Unix socket.
+func (c *IPCClient) Healthy(ctx context.Context) bool {
+	hr, ok := c.Health(ctx)
+	return ok && hr.OK
 }
 
 // PostJSON sends a POST request to path on the daemon Unix socket and decodes the response into out.

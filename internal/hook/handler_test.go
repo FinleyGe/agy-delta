@@ -82,3 +82,52 @@ func TestHookRunAgainstDaemonAndFailOpen(t *testing.T) {
 		t.Fatalf("expected untracked PreToolUse decision allow, got %+v (%s)", preResp, out.String())
 	}
 }
+
+func TestHookForwardsDeltaMuxAttachEnv(t *testing.T) {
+	var got daemon.HookPayload
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode hook payload: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	})
+	ipc := &daemon.IPCClient{
+		DataDir: t.TempDir(),
+		HTTP: &http.Client{
+			Transport: handlerTransport{h: handler},
+			Timeout:   3 * time.Second,
+		},
+	}
+
+	t.Setenv("WT_THREAD_ID", "th_mux_env_1")
+	t.Setenv("WT_WORKTREE_REF", "wt_ref_env_1")
+	t.Setenv("WT_DIR", "/tmp/delta-mux-wt")
+	t.Setenv("DELTA_MUX_NODE_ID", "node_env_1")
+	t.Setenv("DELTA_MUX_MANAGED_MOUNT", "1")
+
+	var out bytes.Buffer
+	err := RunWithClient(context.Background(), "SessionStart", strings.NewReader(`{"conversationId":"conv-mux-1","hookEventName":"SessionStart","cwd":"/tmp/delta-mux-wt"}`), &out, t.TempDir(), "", ipc, false)
+	if err != nil {
+		t.Fatalf("RunWithClient: %v", err)
+	}
+	if got.ExternalThreadID != "th_mux_env_1" ||
+		got.ExternalWorktreeRef != "wt_ref_env_1" ||
+		got.ExternalMountDir != "/tmp/delta-mux-wt" ||
+		got.ExternalNodeID != "node_env_1" ||
+		!got.ExternalManagedMount {
+		t.Fatalf("expected delta-mux attach fields forwarded, got %+v", got)
+	}
+
+	// When DELTA_MUX_MANAGED_MOUNT is unset/0, ExternalManagedMount must remain false.
+	got = daemon.HookPayload{}
+	t.Setenv("DELTA_MUX_MANAGED_MOUNT", "0")
+	out.Reset()
+	err = RunWithClient(context.Background(), "SessionStart", strings.NewReader(`{"conversationId":"conv-mux-2","hookEventName":"SessionStart"}`), &out, t.TempDir(), "", ipc, false)
+	if err != nil {
+		t.Fatalf("RunWithClient unmanaged: %v", err)
+	}
+	if got.ExternalManagedMount {
+		t.Fatalf("expected ExternalManagedMount=false when DELTA_MUX_MANAGED_MOUNT=0, got %+v", got)
+	}
+}

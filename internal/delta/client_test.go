@@ -99,6 +99,31 @@ case "$1 $2" in
     echo '{"thread_id":"thread_fork_1"}'
     exit 0
     ;;
+  "thread list")
+    echo '[{"id":"thread_root_1","name":"Root Thread","archived":false,"join_id":"thread_join_root","status":"streaming","created_at_utc":"2026-12-07 09:00:00 UTC","index":1,"generated_title":"Root","summary":"Root summary"}]'
+    exit 0
+    ;;
+  "thread tree")
+    echo '{"root_id":"thread_root_1","root_name":"Root Thread","current_id":"thread_root_1","threads":[{"id":"thread_sub_1","parent_id":"thread_root_1","name":"Sub A","kind":"plain","archived":false,"agent_spawned":false,"current":false}],"next_cursor":null}'
+    exit 0
+    ;;
+  "thread search")
+    echo '{"query":"test","returned":1,"hits":[{"id":"thread_root_1","name":"Root Thread","local":true}],"notes":[]}'
+    exit 0
+    ;;
+  "thread send")
+    MSG=$(cat)
+    printf '{"ok":true,"echo":"%s"}\n' "$MSG"
+    exit 0
+    ;;
+  "thread archive"|"thread unarchive")
+    echo '{"ok":true}'
+    exit 0
+    ;;
+  "open"*)
+    echo '{"ok":true}'
+    exit 0
+    ;;
   "thread capture")
     echo '{"ok":true}'
     exit 0
@@ -333,5 +358,112 @@ echo '{"thread_id":"thread_test_1"}'
 	}
 	if !strings.Contains(lines[1], "--title Standalone Title") {
 		t.Fatalf("expected --title included when Source is empty, got %q", lines[1])
+	}
+}
+
+func TestThreadTreeSearchSendArchiveAndOpen(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "args.log")
+	stdinFile := filepath.Join(dir, "stdin.log")
+	bin := filepath.Join(dir, "delta")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "` + logFile + `"
+if [ "$1" = "--json" ] && [ "$2" = "open" ]; then
+  echo '{"error":{"code":"unsupported_json","message":"delta open has no JSON output; omit --json","retryable":false}}'
+  exit 1
+fi
+if [ "$1" = "--json" ]; then
+  shift
+fi
+case "$1 $2" in
+  "thread list")
+    echo '[{"id":"t_root","name":"Root","archived":false,"join_id":"thread_abc","status":"streaming","created_at_utc":"2026-12-07 09:00:00 UTC","index":1,"generated_title":"Root","summary":"Summary"}]'
+    ;;
+  "thread tree")
+    echo '{"root_id":"t_root","root_name":"Root","current_id":null,"threads":[{"id":"t_sub","parent_id":"t_root","name":"Sub","kind":"plain","archived":false,"agent_spawned":true,"current":false}],"next_cursor":null}'
+    ;;
+  "thread search")
+    echo '{"query":"-is:archived","returned":1,"hits":[{"id":"t_root","name":"Root","local":true}],"notes":[]}'
+    ;;
+  "thread send")
+    cat > "` + stdinFile + `"
+    echo '{"ok":true}'
+    ;;
+  "thread archive"|"thread unarchive")
+    echo '{"ok":true}'
+    ;;
+  "open"*)
+    echo '{"ok":true}'
+    ;;
+  *)
+    echo '{"error":{"code":"unknown","message":"unexpected"}}'
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewClient(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	list, err := c.ThreadList(ctx, true)
+	if err != nil || len(list) != 1 || list[0].ID != "t_root" {
+		t.Fatalf("ThreadList: err=%v list=%+v", err, list)
+	}
+
+	tree, err := c.ThreadTree(ctx, "t_root", 0)
+	if err != nil || tree.RootID != "t_root" || len(tree.Threads) != 1 || !tree.Threads[0].AgentSpawned {
+		t.Fatalf("ThreadTree: err=%v tree=%+v", err, tree)
+	}
+
+	searchRes, err := c.ThreadSearch(ctx, ThreadSearchOptions{Query: "-is:archived repo:agy-delta", Local: true, Limit: 20})
+	if err != nil || searchRes["returned"] != float64(1) {
+		t.Fatalf("ThreadSearch: err=%v res=%+v", err, searchRes)
+	}
+
+	if _, err := c.ThreadSend(ctx, "t_sub", "- leading dash\nsecond line", "t_root"); err != nil {
+		t.Fatalf("ThreadSend: %v", err)
+	}
+	gotStdin, err := os.ReadFile(stdinFile)
+	if err != nil || string(gotStdin) != "- leading dash\nsecond line" {
+		t.Fatalf("ThreadSend stdin mismatch: err=%v got=%q", err, string(gotStdin))
+	}
+
+	if _, err := c.ThreadArchive(ctx, "t_sub"); err != nil {
+		t.Fatalf("ThreadArchive: %v", err)
+	}
+	if _, err := c.ThreadUnarchive(ctx, "t_sub"); err != nil {
+		t.Fatalf("ThreadUnarchive: %v", err)
+	}
+	if _, err := c.Open(ctx, "ksQQ12345"); err != nil {
+		t.Fatalf("Open thread id: %v", err)
+	}
+	if _, err := c.Open(ctx, "thread_01abc"); err != nil {
+		t.Fatalf("Open join id: %v", err)
+	}
+
+	loggedBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged := string(loggedBytes)
+	if !strings.Contains(logged, "--json thread list --subagents") {
+		t.Fatalf("expected --subagents in ThreadList log: %s", logged)
+	}
+	if !strings.Contains(logged, "--json thread search --local -n 20 -- -is:archived repo:agy-delta") {
+		t.Fatalf("expected -- separator before negative search query: %s", logged)
+	}
+	if !strings.Contains(logged, "--json thread send --from t_root t_sub") {
+		t.Fatalf("expected --from in ThreadSend log: %s", logged)
+	}
+	if !strings.Contains(logged, "open delta://thread/ksQQ12345") || strings.Contains(logged, "--json open") {
+		t.Fatalf("expected delta://thread/ normalization without --json: %s", logged)
+	}
+	if !strings.Contains(logged, "open https://delta.dev/join/thread_01abc") {
+		t.Fatalf("expected https://delta.dev/join/ normalization without --json: %s", logged)
 	}
 }

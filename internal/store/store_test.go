@@ -111,3 +111,44 @@ func TestResolveDataDirPrecedence(t *testing.T) {
 		t.Fatalf("expected fallback to PLUGIN_DATA, got %q", got)
 	}
 }
+
+func TestReadSessionsFromDirAndSiblingDataDirs(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	got, err := ReadSessionsFromDir(missingDir)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("expected (nil, nil) for missing dir, got (%+v, %v)", got, err)
+	}
+	if _, statErr := os.Stat(missingDir); !os.IsNotExist(statErr) {
+		t.Fatalf("ReadSessionsFromDir must not create missing dir, statErr=%v", statErr)
+	}
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	if siblings := SiblingDataDirs(t.TempDir()); len(siblings) != 0 {
+		t.Fatalf("expected no sibling dirs for custom temp dir, got %+v", siblings)
+	}
+
+	desktopDir := filepath.Join(fakeHome, ".gemini", "antigravity", "plugin_data", "delta")
+	cliDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "plugin_data", "delta")
+	fallbackDir := filepath.Join(fakeHome, ".gemini", "antigravity-delta")
+	siblings := SiblingDataDirs(desktopDir)
+	if len(siblings) != 2 || siblings[0] != cliDir || siblings[1] != fallbackDir {
+		t.Fatalf("unexpected sibling dirs for desktop: %+v", siblings)
+	}
+
+	cliStore, err := New(cliDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cliStore.SaveSession(&SessionBinding{
+		ConversationID: "conv-from-cli",
+		ThreadID:       "thread-cli-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	readBack, err := ReadSessionsFromDir(cliDir)
+	if err != nil || len(readBack) != 1 || readBack[0].ConversationID != "conv-from-cli" {
+		t.Fatalf("ReadSessionsFromDir unexpected: (%+v, %v)", readBack, err)
+	}
+}

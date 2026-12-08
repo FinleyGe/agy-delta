@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/finleyge/agy-delta/internal/daemon"
@@ -48,6 +49,27 @@ func RunWithClient(ctx context.Context, eventFlag string, r io.Reader, w io.Writ
 		payload.HookEventName = eventFlag
 	}
 	payload.CallerPID = os.Getppid()
+	if vis := strings.TrimSpace(os.Getenv("AGY_DELTA_AUTO_BIND_VISIBILITY")); vis == "private" || vis == "organization" {
+		payload.AutoBindVisibility = vis
+	}
+	if payload.ExternalThreadID == "" {
+		payload.ExternalThreadID = strings.TrimSpace(os.Getenv("WT_THREAD_ID"))
+	}
+	if payload.ExternalWorktreeRef == "" {
+		payload.ExternalWorktreeRef = strings.TrimSpace(os.Getenv("WT_WORKTREE_REF"))
+	}
+	if payload.ExternalMountDir == "" {
+		payload.ExternalMountDir = strings.TrimSpace(os.Getenv("WT_DIR"))
+	}
+	if payload.ExternalNodeID == "" {
+		payload.ExternalNodeID = strings.TrimSpace(os.Getenv("DELTA_MUX_NODE_ID"))
+	}
+	if !payload.ExternalManagedMount {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("DELTA_MUX_MANAGED_MOUNT"))) {
+		case "1", "true", "yes":
+			payload.ExternalManagedMount = true
+		}
+	}
 
 	hctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()

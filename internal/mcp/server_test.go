@@ -87,14 +87,51 @@ func TestMCPHandshakeListAndToolCall(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 25 {
-		t.Fatalf("expected 25 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 14 {
+		t.Fatalf("expected 14 tools, got %d", len(listResp.Result.Tools))
 	}
+	toolNames := make(map[string]bool, len(listResp.Result.Tools))
 	var deltaStatus ToolDefinition
 	for _, tool := range listResp.Result.Tools {
+		toolNames[tool.Name] = true
 		if tool.Name == "delta_status" {
 			deltaStatus = tool
-			break
+		}
+	}
+	for _, required := range []string{
+		"delta_status",
+		"delta_auth_status",
+		"delta_org_list",
+		"delta_org_switch",
+		"delta_share",
+		"delta_unshare",
+		"delta_invite",
+		"delta_setup",
+		"delta_sync",
+		"delta_stop_turn",
+		"delta_read_history",
+		"delta_join_prepare",
+		"delta_thread_fork",
+		"delta_thread_discard",
+	} {
+		if !toolNames[required] {
+			t.Fatalf("expected tool %q in tools/list", required)
+		}
+	}
+	for _, removed := range []string{
+		"delta_worktree_list",
+		"delta_worktree_create",
+		"delta_thread_tree",
+		"delta_thread_search",
+		"delta_thread_archive",
+		"delta_thread_unarchive",
+		"delta_open",
+		"delta_agy_conversations",
+		"delta_agy_new_chat",
+		"delta_sync_remote",
+	} {
+		if toolNames[removed] {
+			t.Fatalf("expected removed tool %q to be absent from tools/list", removed)
 		}
 	}
 	uiMeta, _ := deltaStatus.Meta["ui"].(map[string]any)

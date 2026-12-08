@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -123,9 +122,7 @@ func (c *Client) StartWatch(ctx context.Context, opts WatchOptions) (*WatchProce
 	}
 
 	cmd := exec.Command(c.BinPath, args...)
-	if len(c.Env) > 0 {
-		cmd.Env = append(os.Environ(), c.Env...)
-	}
+	cmd.Env = c.effectiveEnv()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("watch stdout pipe: %w", err)

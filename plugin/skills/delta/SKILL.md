@@ -2,20 +2,26 @@
 name: delta
 description: >-
   Share Antigravity conversations and Git checkouts via Delta, join shared threads,
-  configure automatic repository syncing, manage teams/organizations, and inspect,
-  attach, diff, merge, or separate Delta worktrees. Activate when the user invokes
-  /delta or asks to share, join, sync, or manage Delta threads or worktrees.
+  configure automatic repository syncing, switch organizations, sync collaborator
+  comments, and inspect Delta session status. Activate when the user invokes /delta
+  or asks to share, join, sync, or troubleshoot Delta collaboration.
 ---
 
-# Delta Collaboration & Worktree Skill (`/delta`)
+# Delta Collaboration Skill (`/delta`)
 
-Use this skill whenever the user invokes `/delta` or asks to share, join, configure,
-troubleshoot, or manage Delta threads and worktrees.
+Use this skill whenever the user invokes `/delta` or asks to share, join, sync, configure,
+or troubleshoot Delta collaboration for the current Antigravity session.
 
 > [!IMPORTANT]
 > NEVER invoke the `delta` CLI directly via `run_command` — Antigravity's terminal sandbox
 > blocks `delta` from accessing `~/Library/Application Support/delta` and the network.
 > ALWAYS use the `delta_*` MCP tools exposed by this plugin.
+
+> [!NOTE]
+> `agy-delta` is the Antigravity ↔ Delta session bridge. Multi-worktree management, global
+> thread-tree navigation, diff/merge orchestration, and multi-chat launching are handled by
+> `delta-mux`. When running inside a `delta-mux` tab (`DELTA_MUX_MANAGED_MOUNT=1`),
+> `agy-delta` automatically attaches to `WT_THREAD_ID` and reuses `delta-mux`'s mount.
 
 ## Command Routing
 
@@ -23,10 +29,10 @@ Interpret arguments after `/delta` as follows:
 
 - **`/delta` (no arguments) or `/delta status`**:
   Call `delta_status` and `delta_auth_status`, then summarize the current binding, share URL,
-  sync queue count, any errors/advice, and attached worktrees. Offer next actions.
-  In Antigravity Desktop, `delta_status` also exposes the interactive **Delta** MCP App panel
-  in the side pane (`aux_pane`, accessible via **Overview > Plugins** or `+`) and full-page
-  sidebar (`global`).
+  sync queue count, mount status (including `external_mount` / `managed_by` when attached to
+  `delta-mux`), and any errors/advice. Offer next actions.
+  In Antigravity Desktop, `delta_status` also opens the **Delta** MCP App card (`ui://delta/panel.html`)
+  in the side pane (`aux_pane`) and full-page sidebar (`global`).
 
 - **`/delta share [email...]`**:
   1. Never share silently without confirming the audience unless emails were explicitly provided
@@ -36,18 +42,21 @@ Interpret arguments after `/delta` as follows:
      or invite specific email addresses.
   3. Call `delta_share` with the user's workspace `cwd` and chosen `visibility`/`emails`.
   4. Present the resulting `share_url` clearly and explain that teammates can join via
-     `agy-delta join <share_url>` (CLI) or `delta_join_prepare` (Desktop 2.0).
+     `agy-delta join <share_url>` (CLI) or `delta_join_prepare` (Desktop).
 
 - **`/delta unshare`**:
   Call `delta_unshare` and confirm that the thread is now private while keeping active syncing
   and explicit invitations intact.
+
+- **`/delta invite <email...>`**:
+  Call `delta_invite` with the requested `emails` to invite teammates to the bound thread.
 
 - **`/delta join <link-or-thread-id>`**:
   1. Note that Antigravity cannot change an active session's workspace directory in place.
   2. Call `delta_join_prepare` with `link` to mount the shared checkouts on disk.
   3. Provide the exact mounted `directory` path and instruct the user to either:
      - **Antigravity CLI**: Run `agy-delta join <link>` in a terminal (auto-mounts, launches `agy` in the checkout, and cleans up mounts on exit), OR open `agy` in the mounted `directory`.
-     - **Antigravity 2.0 Desktop**: Open the mounted `directory` as a workspace/project; `SessionStart` will automatically bind the conversation and inject thread history.
+     - **Antigravity Desktop**: Open the mounted `directory` as a workspace/project; `SessionStart` will automatically bind the conversation and inject thread history.
 
 - **`/delta setup`**:
   1. Call `delta_org_list` so the user can choose a team (or skip for personal/private).
@@ -56,23 +65,16 @@ Interpret arguments after `/delta` as follows:
      `.delta/settings.json` (automatically excluded via `.git/info/exclude`).
 
 - **`/delta sync`**:
-  Call `delta_sync_remote` to pull any unread teammate messages/comments and flush the outbox.
+  Call `delta_sync` to pull any unread teammate messages/comments and flush the outbox.
 
 - **`/delta stop`**:
   Call `delta_stop_turn` to stop the currently running turn on the Delta thread.
 
-- **`/delta org <list|current|switch|invite>`**:
-  Route to `delta_org_list`, `delta_org_switch`, or `delta_org_invite`.
+- **`/delta history [format] [messages]`**:
+  Call `delta_read_history` (`format`: `messages`, `prose`, `comments`, or `highlights`; optional `messages` range like `1-20`).
 
-- **`/delta worktree <list|create|attach|detach|mount|diff|merge|separate|add>`**:
-  - `list`: call `delta_worktree_list`
-  - `create`: call `delta_worktree_create`
-  - `attach` / `detach`: call `delta_worktree_attach` / `delta_worktree_detach`
-  - `mount`: call `delta_worktree_mount`
-  - `diff`: call `delta_worktree_diff` (always preview diff/conflicts before merging!)
-  - `merge`: confirm with user if conflicts exist, then call `delta_worktree_merge` (or `delta_thread_merge` for subthreads)
-  - `separate`: call `delta_worktree_separate`
-  - `add`: call `delta_add_files`
+- **`/delta org <list|switch <id>>`**:
+  Route to `delta_org_list` or `delta_org_switch`.
 
 - **Offline conflict (`reload_required`)**:
   Explain that offline edits conflicted with remote changes, and offer `delta_thread_fork`

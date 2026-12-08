@@ -18,12 +18,14 @@ import (
 type SessionRuntime struct {
 	daemon  *Daemon
 	mu      sync.Mutex
+	flushMu sync.Mutex
 	binding *store.SessionBinding
 	view    *remote.RemoteView
 	tracker *transcript.ToolTracker
 
 	ctx    context.Context
 	cancel context.CancelFunc
+	wg     sync.WaitGroup
 
 	watchProc *delta.WatchProcess
 	mountProc *delta.MountProcess
@@ -57,13 +59,21 @@ func newSessionRuntime(d *Daemon, sb *store.SessionBinding) *SessionRuntime {
 
 // Start launches the outbox flusher and watch/mount supervisors for this session.
 func (sr *SessionRuntime) Start() {
-	go sr.outboxLoop()
-	go sr.watchLoop()
+	sr.wg.Add(2)
+	go func() {
+		defer sr.wg.Done()
+		sr.outboxLoop()
+	}()
+	go func() {
+		defer sr.wg.Done()
+		sr.watchLoop()
+	}()
 	_ = sr.ensureMount()
 	sr.triggerFlush()
 }
 
 // Stop gracefully stops watch and mount subprocesses (giving mount time to upload final edits).
+// External mounts (e.g. managed by delta-mux) are never stopped or unmounted by agy-delta.
 func (sr *SessionRuntime) Stop() {
 	sr.mu.Lock()
 	if sr.closed {
@@ -73,6 +83,7 @@ func (sr *SessionRuntime) Stop() {
 	sr.closed = true
 	wp := sr.watchProc
 	mp := sr.mountProc
+	externalMount := sr.binding.ExternalMount
 	sr.watchProc = nil
 	sr.mountProc = nil
 	sr.mu.Unlock()
@@ -81,9 +92,10 @@ func (sr *SessionRuntime) Stop() {
 	if wp != nil {
 		_ = wp.Stop(2 * time.Second)
 	}
-	if mp != nil {
+	if mp != nil && !externalMount {
 		_ = mp.Stop(8 * time.Second)
 	}
+	sr.wg.Wait()
 }
 
 func (sr *SessionRuntime) triggerFlush() {
@@ -95,7 +107,7 @@ func (sr *SessionRuntime) triggerFlush() {
 
 func (sr *SessionRuntime) ensureMount() error {
 	sr.mu.Lock()
-	if sr.closed || sr.mountProc != nil {
+	if sr.closed || sr.mountProc != nil || sr.binding.ExternalMount || sr.binding.MountMode == store.MountModeExternal {
 		sr.mu.Unlock()
 		return nil
 	}
@@ -154,16 +166,14 @@ func (sr *SessionRuntime) ensureMount() error {
 			sr.mountProc = nil
 		}
 		sr.mu.Unlock()
-		sr.daemon.broadcast("session_update", sr.Summary())
 	}(mp)
 
-	sr.daemon.broadcast("session_update", sr.Summary())
 	return nil
 }
 
 func (sr *SessionRuntime) hotRemountJoined() {
 	sr.mu.Lock()
-	if sr.closed || sr.binding.MountMode != store.MountModeJoined {
+	if sr.closed || sr.binding.ExternalMount || sr.binding.MountMode != store.MountModeJoined {
 		sr.mu.Unlock()
 		return
 	}
@@ -205,7 +215,6 @@ func (sr *SessionRuntime) hotRemountJoined() {
 	if oldMount != nil {
 		_ = oldMount.Stop(5 * time.Second)
 	}
-	sr.daemon.broadcast("session_update", sr.Summary())
 }
 
 func (sr *SessionRuntime) recordMountError(err error) {
@@ -255,9 +264,13 @@ func (sr *SessionRuntime) watchLoop() {
 		}
 
 		sr.mu.Lock()
+		if sr.closed {
+			sr.mu.Unlock()
+			_ = wp.Stop(2 * time.Second)
+			return
+		}
 		sr.watchProc = wp
 		sr.mu.Unlock()
-		sr.daemon.broadcast("session_update", sr.Summary())
 
 		backoff = 1 * time.Second
 		for ev := range wp.Events() {
@@ -269,7 +282,6 @@ func (sr *SessionRuntime) watchLoop() {
 			sr.watchProc = nil
 		}
 		sr.mu.Unlock()
-		sr.daemon.broadcast("session_update", sr.Summary())
 
 		select {
 		case <-sr.ctx.Done():
@@ -312,7 +324,7 @@ func (sr *SessionRuntime) handleWatchEvent(ev delta.WatchEvent) {
 		delete(sr.children, ev.ThreadID)
 	case "worktrees":
 		sr.worktrees = append([]delta.WatchWorktree(nil), ev.Worktrees...)
-		if sr.binding.MountMode == store.MountModeJoined {
+		if !sr.binding.ExternalMount && sr.binding.MountMode == store.MountModeJoined {
 			go sr.hotRemountJoined()
 		}
 	case "producer.turn":
@@ -329,12 +341,6 @@ func (sr *SessionRuntime) handleWatchEvent(ev delta.WatchEvent) {
 
 	_ = sr.daemon.store.SaveSession(sr.binding)
 	sr.mu.Unlock()
-
-	sr.daemon.broadcast("watch_event", map[string]any{
-		"conversation_id": sr.binding.ConversationID,
-		"thread_id":       sr.binding.ThreadID,
-		"event":           ev,
-	})
 }
 
 func (sr *SessionRuntime) outboxLoop() {
@@ -364,9 +370,37 @@ func (sr *SessionRuntime) outboxLoop() {
 }
 
 func (sr *SessionRuntime) flushOnce() time.Duration {
+	fctx, fcancel := context.WithTimeout(sr.ctx, 20*time.Second)
+	defer fcancel()
+	return sr.flushOnceWithContext(fctx)
+}
+
+// FlushNow synchronously flushes queued outbox records before ending a session.
+func (sr *SessionRuntime) FlushNow(ctx context.Context) {
+	for i := 0; i < 5; i++ {
+		if ctx.Err() != nil {
+			return
+		}
+		delay := sr.flushOnceWithContext(ctx)
+		if delay > 0 {
+			return
+		}
+		sr.mu.Lock()
+		convID := sr.binding.ConversationID
+		sr.mu.Unlock()
+		pending, err := sr.daemon.store.Pending(convID)
+		if err != nil || len(pending) == 0 {
+			return
+		}
+	}
+}
+
+func (sr *SessionRuntime) flushOnceWithContext(ctx context.Context) time.Duration {
 	if sr.daemon.deltaClient == nil {
 		return 0
 	}
+	sr.flushMu.Lock()
+	defer sr.flushMu.Unlock()
 
 	sr.mu.Lock()
 	convID := sr.binding.ConversationID
@@ -398,9 +432,7 @@ func (sr *SessionRuntime) flushOnce() time.Duration {
 		batch = batch[:50]
 	}
 
-	fctx, fcancel := context.WithTimeout(sr.ctx, 20*time.Second)
-	receipts, err := sr.daemon.deltaClient.ThreadAppend(fctx, target, source, extID, delta.ProducerName, ackMode, batch)
-	fcancel()
+	receipts, err := sr.daemon.deltaClient.ThreadAppend(ctx, target, source, extID, delta.ProducerName, ackMode, batch)
 
 	var ackSeqs []int64
 	fenced := false
@@ -435,7 +467,6 @@ func (sr *SessionRuntime) flushOnce() time.Duration {
 		_ = sr.daemon.store.SaveSession(sr.binding)
 		sr.mu.Unlock()
 
-		sr.daemon.broadcast("session_update", sr.Summary())
 		if delta.ClassifyFailure(err) == delta.FailureTransient {
 			if errors.As(err, &ce) && ce.RetryAfterMs != nil && *ce.RetryAfterMs > 0 {
 				return time.Duration(*ce.RetryAfterMs) * time.Millisecond
@@ -450,7 +481,6 @@ func (sr *SessionRuntime) flushOnce() time.Duration {
 	_ = sr.daemon.store.SaveSession(sr.binding)
 	sr.mu.Unlock()
 
-	sr.daemon.broadcast("session_update", sr.Summary())
 	if len(pending) > len(batch) {
 		sr.triggerFlush()
 	}
@@ -589,12 +619,14 @@ func (sr *SessionRuntime) Summary() SessionSummary {
 		chList = append(chList, ch)
 	}
 	return SessionSummary{
-		Binding:      &cp,
-		PendingCount: len(pending),
-		Watching:     sr.watchProc != nil,
-		Mounted:      sr.mountProc != nil,
-		Presence:     append([]delta.ThreadUser(nil), sr.presence...),
-		Worktrees:    append([]delta.WatchWorktree(nil), sr.worktrees...),
-		Children:     chList,
+		Binding:       &cp,
+		PendingCount:  len(pending),
+		Watching:      sr.watchProc != nil,
+		Mounted:       sr.mountProc != nil,
+		ExternalMount: sr.binding.ExternalMount,
+		ManagedBy:     sr.binding.ExternalManagedBy,
+		Presence:      append([]delta.ThreadUser(nil), sr.presence...),
+		Worktrees:     append([]delta.WatchWorktree(nil), sr.worktrees...),
+		Children:      chList,
 	}
 }

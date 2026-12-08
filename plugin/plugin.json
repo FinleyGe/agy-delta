@@ -3,12 +3,12 @@
   "name": "delta",
   "displayName": "Delta",
   "version": "0.1.0",
-  "description": "Share Antigravity CLI and Desktop 2.0 sessions, sync Git worktrees, and collaborate live with teammates via Delta.",
+  "description": "Antigravity to Delta conversation bridge plugin for live session sharing, transcript recording, and teammate collaboration.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Show my Delta status and open the collaboration panel",
     "Share this conversation and Git checkout with my Delta team",
-    "List or diff my Delta worktrees for this thread"
+    "Sync unread teammate comments from Delta"
   ],
   "author": {
     "name": "agy-delta"

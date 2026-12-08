@@ -35,13 +35,13 @@ func strArrayProp(desc string) map[string]any {
 	}
 }
 
-// AllTools returns the 25 Delta collaboration and worktree management tools.
+// AllTools returns the 14 session-focused Delta collaboration and recovery tools.
 func AllTools() []ToolDefinition {
 	return []ToolDefinition{
-		// Session & Collaboration (13 tools)
+		// Session & Collaboration (12 tools)
 		{
 			Name:        "delta_status",
-			Description: "Inspect Delta binding, sync status, share URL, outbox queue count, and attached worktrees for the current or all conversations.",
+			Description: "Inspect Delta binding, sync status, share URL, external mount status, and outbox queue count for the current or all conversations.",
 			InputSchema: objSchema(map[string]any{
 				"conversation_id": strProp("Optional Antigravity conversation ID (defaults to ANTIGRAVITY_CONVERSATION_ID)."),
 				"all":             boolProp("When true, return full daemon state across all conversations."),
@@ -75,13 +75,6 @@ func AllTools() []ToolDefinition {
 			InputSchema: objSchema(map[string]any{
 				"organization_id": strProp("Target Delta organization ID."),
 			}, "organization_id"),
-		},
-		{
-			Name:        "delta_org_invite",
-			Description: "Invite teammates by email to the selected Delta organization.",
-			InputSchema: objSchema(map[string]any{
-				"emails": strArrayProp("Email addresses to invite to the organization."),
-			}, "emails"),
 		},
 		{
 			Name:        "delta_share",
@@ -131,7 +124,7 @@ func AllTools() []ToolDefinition {
 			}, "cwd", "mode"),
 		},
 		{
-			Name:        "delta_sync_remote",
+			Name:        "delta_sync",
 			Description: "Fetch any unread remote teammate messages or comments and trigger an immediate outbox flush.",
 			InputSchema: objSchema(map[string]any{
 				"conversation_id": strProp("Conversation ID (defaults to current conversation)."),
@@ -156,108 +149,19 @@ func AllTools() []ToolDefinition {
 			}),
 		},
 
-		// Worktree Management (10 tools)
-		{
-			Name:        "delta_worktree_list",
-			Description: "List standalone local Delta worktrees or all worktrees attached to a shared Delta thread.",
-			InputSchema: objSchema(map[string]any{
-				"conversation_id": strProp("Optional conversation ID to resolve bound thread."),
-				"thread":          strProp("Optional thread ID or URL; omit to list standalone local worktrees."),
-			}),
-		},
-		{
-			Name:        "delta_worktree_create",
-			Description: "Create a Delta worktree from a Git repository checkout at HEAD or a specific revision.",
-			InputSchema: objSchema(map[string]any{
-				"repo_dir":        strProp("Path to the Git repository checkout."),
-				"revision":        strProp("Optional Git revision (defaults to HEAD)."),
-				"organization_id": strProp("Optional Delta organization ID."),
-			}, "repo_dir"),
-		},
-		{
-			Name:        "delta_worktree_attach",
-			Description: "Attach an existing Delta worktree reference to a thread.",
-			InputSchema: objSchema(map[string]any{
-				"reference":       strProp("Worktree UUID or reference (optionally with #t=TIMELINE)."),
-				"conversation_id": strProp("Optional conversation ID to resolve bound thread."),
-				"thread":          strProp("Optional thread ID or URL."),
-			}, "reference"),
-		},
-		{
-			Name:        "delta_worktree_detach",
-			Description: "Detach a worktree from a thread without deleting local files.",
-			InputSchema: objSchema(map[string]any{
-				"reference":       strProp("Worktree UUID or reference."),
-				"conversation_id": strProp("Optional conversation ID to resolve bound thread."),
-				"thread":          strProp("Optional thread ID or URL."),
-			}, "reference"),
-		},
-		{
-			Name:        "delta_worktree_mount",
-			Description: "Mount a shared worktree into an existing local checkout (--existing-checkout) and keep syncing it.",
-			InputSchema: objSchema(map[string]any{
-				"reference": strProp("Worktree reference to mount."),
-				"directory": strProp("Existing local checkout directory to adopt."),
-			}, "reference", "directory"),
-		},
-		{
-			Name:        "delta_worktree_diff",
-			Description: "Preview changes and conflicts of merging a source worktree timeline into a destination worktree without modifying files.",
-			InputSchema: objSchema(map[string]any{
-				"worktree_ref":     strProp("Destination worktree reference."),
-				"merge_source_ref": strProp("Source worktree reference to diff."),
-				"version":          strProp("Optional exact source history frontier."),
-			}, "worktree_ref", "merge_source_ref"),
-		},
-		{
-			Name:        "delta_worktree_merge",
-			Description: "Merge a source worktree timeline into a destination worktree.",
-			InputSchema: objSchema(map[string]any{
-				"source_ref": strProp("Source worktree reference."),
-				"dest_ref":   strProp("Destination worktree reference."),
-				"version":    strProp("Optional exact source history frontier."),
-			}, "source_ref", "dest_ref"),
-		},
-		{
-			Name:        "delta_worktree_separate",
-			Description: "Give an existing checkout that shares a Delta worktree binding with another directory its own independent worktree.",
-			InputSchema: objSchema(map[string]any{
-				"directory": strProp("Existing checkout directory to separate."),
-			}, "directory"),
-		},
-		{
-			Name:        "delta_thread_merge",
-			Description: "Merge a subthread's worktrees into its parent thread (or parent into direct subthread).",
-			InputSchema: objSchema(map[string]any{
-				"source_thread": strProp("Source thread ID or reference."),
-				"dest_thread":   strProp("Destination thread ID or reference."),
-			}, "source_thread", "dest_thread"),
-		},
-		{
-			Name:        "delta_add_files",
-			Description: "Explicitly sync files or directories inside a mounted checkout that Delta skipped because Git tracks nothing in their directory.",
-			InputSchema: objSchema(map[string]any{
-				"work_dir": strProp("Mounted checkout directory."),
-				"paths":    strArrayProp("File or directory paths to add."),
-				"force":    boolProp("Also add files ignored by .gitignore."),
-			}, "work_dir", "paths"),
-		},
-
-		// Offline Conflict Recovery (2 tools)
+		// Offline Conflict Recovery (2 tools for reload_required recovery)
 		{
 			Name:        "delta_thread_fork",
-			Description: "Fork a thread (e.g., to preserve conflicting local changes when reload_required occurs).",
+			Description: "Fork a thread to preserve conflicting local changes when reload_required occurs.",
 			InputSchema: objSchema(map[string]any{
-				"conversation_id":  strProp("Conversation ID (defaults to current conversation)."),
-				"thread":           strProp("Optional explicit thread ID or URL."),
-				"name":             strProp("Optional name for the forked thread."),
-				"subthread":        boolProp("Create as a subthread of the thread."),
-				"shared_worktrees": boolProp("Share parent worktrees instead of private forks."),
+				"conversation_id": strProp("Conversation ID (defaults to current conversation)."),
+				"thread":          strProp("Optional explicit thread ID or URL."),
+				"name":            strProp("Optional name for the forked thread."),
 			}),
 		},
 		{
 			Name:        "delta_thread_discard",
-			Description: "Preview or discard rejected offline changes on a Delta thread (use force=true to discard).",
+			Description: "Preview or discard rejected offline changes on a Delta thread after reload_required (use force=true to discard and resume syncing).",
 			InputSchema: objSchema(map[string]any{
 				"conversation_id": strProp("Conversation ID (defaults to current conversation)."),
 				"thread":          strProp("Optional explicit thread ID or URL."),

@@ -5,7 +5,7 @@ GOCACHE ?= /tmp/go-build
 
 all: build
 
-build:
+build: build-ui
 	mkdir -p plugin/bin
 	GOCACHE=$(GOCACHE) go build -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/agy-delta
 
@@ -23,8 +23,9 @@ validate: build
 
 install-cli: build
 	mkdir -p $(HOME)/.local/bin
-	cp $(BINARY) $(HOME)/.local/bin/agy-delta
-	chmod +x $(HOME)/.local/bin/agy-delta
+	cp $(BINARY) $(HOME)/.local/bin/agy-delta.tmp
+	chmod +x $(HOME)/.local/bin/agy-delta.tmp
+	mv -f $(HOME)/.local/bin/agy-delta.tmp $(HOME)/.local/bin/agy-delta
 
 install-plugin: build
 	mkdir -p $(HOME)/.gemini/config/plugins

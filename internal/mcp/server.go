@@ -155,7 +155,7 @@ func (s *Server) handleLine(ctx context.Context, raw []byte, w io.Writer) {
 				"resources": []map[string]any{{
 					"uri":         PanelResourceURI,
 					"name":        "delta_panel",
-					"description": "Interactive Delta collaboration and worktree panel for Antigravity Desktop.",
+					"description": "Current Delta session and collaboration panel for Antigravity Desktop.",
 					"mimeType":    MCPAppMIMEType,
 				}},
 			},
@@ -271,7 +271,7 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		}
 	}
 
-	tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	tctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
 	// Ensure daemon is running when talking via Unix socket (skip when testing with mock HTTP transport).
@@ -282,31 +282,20 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 	}
 
 	routeMap := map[string]string{
-		"delta_status":            "/api/status",
-		"delta_auth_status":       "/api/auth/status",
-		"delta_org_list":          "/api/org/list",
-		"delta_org_switch":        "/api/org/switch",
-		"delta_org_invite":        "/api/org/invite",
-		"delta_share":             "/api/share",
-		"delta_unshare":           "/api/unshare",
-		"delta_invite":            "/api/invite",
-		"delta_join_prepare":      "/api/join/prepare",
-		"delta_setup":             "/api/setup",
-		"delta_sync_remote":       "/api/sync",
-		"delta_stop_turn":         "/api/stop",
-		"delta_read_history":      "/api/history",
-		"delta_worktree_list":     "/api/worktree/list",
-		"delta_worktree_create":   "/api/worktree/create",
-		"delta_worktree_attach":   "/api/worktree/attach",
-		"delta_worktree_detach":   "/api/worktree/detach",
-		"delta_worktree_mount":    "/api/worktree/mount",
-		"delta_worktree_diff":     "/api/worktree/diff",
-		"delta_worktree_merge":    "/api/worktree/merge",
-		"delta_worktree_separate": "/api/worktree/separate",
-		"delta_thread_merge":      "/api/thread/merge",
-		"delta_add_files":         "/api/worktree/add",
-		"delta_thread_fork":       "/api/thread/fork",
-		"delta_thread_discard":    "/api/thread/discard",
+		"delta_status":         "/api/status",
+		"delta_auth_status":    "/api/auth/status",
+		"delta_org_list":       "/api/org/list",
+		"delta_org_switch":     "/api/org/switch",
+		"delta_share":          "/api/share",
+		"delta_unshare":        "/api/unshare",
+		"delta_invite":         "/api/invite",
+		"delta_join_prepare":   "/api/join/prepare",
+		"delta_setup":          "/api/setup",
+		"delta_sync":           "/api/sync",
+		"delta_stop_turn":      "/api/stop",
+		"delta_read_history":   "/api/history",
+		"delta_thread_fork":    "/api/thread/fork",
+		"delta_thread_discard": "/api/thread/discard",
 	}
 
 	route, ok := routeMap[name]
