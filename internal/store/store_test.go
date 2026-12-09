@@ -77,6 +77,20 @@ func TestStoreSessionOutboxAndPendingJoin(t *testing.T) {
 		t.Fatalf("expected only seq 2 pending, got %+v", pending)
 	}
 
+	// SaveSession with a stale lower NextSequence must preserve the higher on-disk NextSequence (3).
+	stale := *loaded
+	stale.NextSequence = 1
+	if err := st.SaveSession(&stale); err != nil {
+		t.Fatalf("SaveSession stale: %v", err)
+	}
+	if stale.NextSequence != 3 {
+		t.Fatalf("expected stale.NextSequence updated to 3, got %d", stale.NextSequence)
+	}
+	reloaded, err := st.GetSession("conv-abc-123")
+	if err != nil || reloaded == nil || reloaded.NextSequence != 3 {
+		t.Fatalf("expected NextSequence=3 preserved on disk, got %+v err=%v", reloaded, err)
+	}
+
 	// PendingJoin matching
 	joinDir := filepath.Join(t.TempDir(), "mounted")
 	_ = os.MkdirAll(joinDir, 0755)

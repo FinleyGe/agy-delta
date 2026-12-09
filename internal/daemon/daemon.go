@@ -36,8 +36,9 @@ type Daemon struct {
 	contractErr string
 	idleTTL     time.Duration
 
-	mu       sync.Mutex
-	sessions map[string]*SessionRuntime
+	mu           sync.Mutex
+	sessions     map[string]*SessionRuntime
+	ignoredConvs map[string]time.Time
 }
 
 // Config configures a Daemon instance.
@@ -90,8 +91,9 @@ func New(cfg Config) (*Daemon, error) {
 		agyClient:   ac,
 		socketPath:  store.SocketPath(st.DataDir()),
 		contractErr: contractErr,
-		idleTTL:     ttl,
-		sessions:    make(map[string]*SessionRuntime),
+		idleTTL:      ttl,
+		sessions:     make(map[string]*SessionRuntime),
+		ignoredConvs: make(map[string]time.Time),
 	}
 	return d, nil
 }
@@ -221,6 +223,11 @@ func (d *Daemon) reapInactiveSessions() {
 			toStop = append(toStop, sr)
 		}
 	}
+	for convID, ts := range d.ignoredConvs {
+		if time.Since(ts) > d.idleTTL {
+			delete(d.ignoredConvs, convID)
+		}
+	}
 	d.mu.Unlock()
 
 	for _, sr := range toStop {
@@ -253,6 +260,44 @@ func (d *Daemon) removeRuntime(convID string, sr *SessionRuntime) {
 		delete(d.sessions, convID)
 	}
 	d.mu.Unlock()
+}
+
+func (d *Daemon) isIgnored(convID string) bool {
+	if convID == "" {
+		return false
+	}
+	d.mu.Lock()
+	_, ok := d.ignoredConvs[convID]
+	d.mu.Unlock()
+	return ok
+}
+
+func (d *Daemon) markIgnored(convID string) {
+	if convID == "" {
+		return
+	}
+	d.mu.Lock()
+	if d.ignoredConvs == nil {
+		d.ignoredConvs = make(map[string]time.Time)
+	}
+	d.ignoredConvs[convID] = time.Now()
+	d.mu.Unlock()
+}
+
+func (d *Daemon) clearIgnored(convID string) {
+	if convID == "" {
+		return
+	}
+	d.mu.Lock()
+	delete(d.ignoredConvs, convID)
+	d.mu.Unlock()
+}
+
+func (d *Daemon) agyClientForHook(p HookPayload) *agy.Client {
+	if ac := agy.NewClient(p.AgyLSAddress, p.AgyCSRFToken); ac != nil {
+		return ac
+	}
+	return d.agyClient
 }
 
 // Handler returns the HTTP mux exposing all daemon IPC routes.
@@ -337,6 +382,11 @@ func (d *Daemon) processHook(ctx context.Context, p HookPayload) HookResponse {
 	if p.ConversationID == "" {
 		return defaultHookResponse(p.HookEventName)
 	}
+	if p.HookEventName == "SessionEnd" {
+		d.clearIgnored(p.ConversationID)
+	} else if d.isIgnored(p.ConversationID) {
+		return defaultHookResponse(p.HookEventName)
+	}
 	cwd := p.Cwd
 	if cwd == "" && len(p.WorkspacePaths) > 0 {
 		cwd = p.WorkspacePaths[0]
@@ -356,13 +406,15 @@ func (d *Daemon) processHook(ctx context.Context, p HookPayload) HookResponse {
 		reloadReq := sr.binding.ReloadRequired
 		sr.mu.Unlock()
 		if superseded {
-			return HookResponse{
-				TerminationBehavior: "terminate",
-				InjectSteps: []InjectStep{{
-					ErrorMessage: &InjectErrorMessage{
-						UserMessage: "Turn stopped: a teammate took over this Delta thread.",
-					},
-				}},
+			if !sr.ClearSupersededForNewTurn(p.InvocationNum, p.LastUserInput, p.TranscriptPath) {
+				return HookResponse{
+					TerminationBehavior: "terminate",
+					InjectSteps: []InjectStep{{
+						ErrorMessage: &InjectErrorMessage{
+							UserMessage: "Turn stopped: a teammate took over this Delta thread.",
+						},
+					}},
+				}
 			}
 		}
 		if reloadReq {
@@ -489,7 +541,7 @@ func (d *Daemon) processHook(ctx context.Context, p HookPayload) HookResponse {
 func (d *Daemon) onSessionStart(ctx context.Context, p HookPayload, cwd string) HookResponse {
 	if existing, _ := d.store.GetSession(p.ConversationID); existing != nil {
 		changed := false
-		if p.CallerPID > 0 && existing.OwnerPID == 0 {
+		if p.CallerPID > 0 && existing.OwnerPID != p.CallerPID {
 			existing.OwnerPID = p.CallerPID
 			changed = true
 		}
@@ -500,12 +552,24 @@ func (d *Daemon) onSessionStart(ctx context.Context, p HookPayload, cwd string) 
 		if changed {
 			_ = d.store.SaveSession(existing)
 		}
-		d.getOrStartRuntime(existing)
+		sr := d.getOrStartRuntime(existing)
+		sr.refreshMetadata(p.CallerPID, p.TranscriptPath)
 		return HookResponse{}
 	}
 
-	// 1. Check if this conversation is a subagent whose parent is already bound to Delta.
-	if d.tryBindSubagent(ctx, p, cwd) != nil {
+	// 1. Check if this conversation is a subagent whose parent is already bound to Delta (or explicitly tagged /btw).
+	if sr, skip := d.tryBindSubagent(ctx, p, cwd); sr != nil {
+		return HookResponse{}
+	} else if skip {
+		d.markIgnored(p.ConversationID)
+		return HookResponse{}
+	}
+
+	// 1b. Skip ephemeral same-PID side conversations (e.g. /btw) so they never occupy the main thread.
+	if skip, perm := d.shouldSkipNonPrimaryConversation(ctx, p, true); skip {
+		if perm {
+			d.markIgnored(p.ConversationID)
+		}
 		return HookResponse{}
 	}
 
@@ -711,18 +775,136 @@ func splitUTF8ByBytes(s string, maxBytes int) []string {
 
 func (d *Daemon) ensureSessionFromDiskOrAuto(ctx context.Context, p HookPayload, cwd string) *SessionRuntime {
 	if sr := d.getRuntime(p.ConversationID); sr != nil {
+		sr.refreshMetadata(p.CallerPID, p.TranscriptPath)
 		return sr
 	}
 	if sb, _ := d.store.GetSession(p.ConversationID); sb != nil {
+		changed := false
+		if p.CallerPID > 0 && sb.OwnerPID != p.CallerPID {
+			sb.OwnerPID = p.CallerPID
+			changed = true
+		}
+		if p.TranscriptPath != "" && sb.TranscriptPath == "" {
+			sb.TranscriptPath = p.TranscriptPath
+			changed = true
+		}
+		if changed {
+			_ = d.store.SaveSession(sb)
+		}
 		return d.getOrStartRuntime(sb)
 	}
-	if sr := d.tryBindSubagent(ctx, p, cwd); sr != nil {
+	if sr, skip := d.tryBindSubagent(ctx, p, cwd); sr != nil {
 		return sr
+	} else if skip {
+		d.markIgnored(p.ConversationID)
+		return nil
+	}
+	if skip, perm := d.shouldSkipNonPrimaryConversation(ctx, p, false); skip {
+		if perm {
+			d.markIgnored(p.ConversationID)
+		}
+		return nil
 	}
 	if sr, _ := d.tryBindExternal(ctx, p, cwd); sr != nil {
 		return sr
 	}
 	return d.tryAutoSyncRepo(ctx, p, cwd)
+}
+
+type siblingSnapshot struct {
+	convID         string
+	transcriptPath string
+	hasActiveTurn  bool
+}
+
+// shouldSkipNonPrimaryConversation detects ephemeral side-question conversations (such as `agy`'s
+// `/btw`) running inside the same `agy` process (`CallerPID == sibling.OwnerPID`) so they never
+// hijack or supersede an occupied Delta thread.
+// When deferOnly is true (e.g. SessionStart), idle ephemeral checks defer without permanently
+// marking the conversation ignored, in case `.db` persistence completes immediately after start.
+func (d *Daemon) shouldSkipNonPrimaryConversation(ctx context.Context, p HookPayload, deferOnly bool) (skip bool, permanent bool) {
+	if p.CallerPID <= 0 || p.ConversationID == "" {
+		return false, false
+	}
+
+	d.mu.Lock()
+	runtimes := make([]*SessionRuntime, 0, len(d.sessions))
+	for _, sr := range d.sessions {
+		runtimes = append(runtimes, sr)
+	}
+	d.mu.Unlock()
+
+	var siblings []siblingSnapshot
+	for _, sr := range runtimes {
+		sr.mu.Lock()
+		convID := sr.binding.ConversationID
+		ownerPID := sr.binding.OwnerPID
+		tp := sr.binding.TranscriptPath
+		hasActiveTurn := sr.binding.ActiveTurnSeq != nil
+		sr.mu.Unlock()
+
+		if convID == "" || convID == p.ConversationID || ownerPID != p.CallerPID {
+			continue
+		}
+		siblings = append(siblings, siblingSnapshot{
+			convID:         convID,
+			transcriptPath: tp,
+			hasActiveTurn:  hasActiveTurn,
+		})
+	}
+	if len(siblings) == 0 {
+		return false, false
+	}
+
+	ac := d.agyClientForHook(p)
+
+	// Guard 1: If a sibling conversation in the same `agy` process currently has an active turn,
+	// another non-subagent conversation in that process must not interrupt or claim the thread.
+	for _, sib := range siblings {
+		if !sib.hasActiveTurn {
+			continue
+		}
+		if ac != nil {
+			sctx, scancel := context.WithTimeout(ctx, time.Second)
+			conv, err := ac.GetConversation(sctx, sib.convID)
+			scancel()
+			if err == nil && conv != nil && conv.State.RunState == "RUN_STATE_IDLE" {
+				// Sibling's ActiveTurnSeq is stale; do not block on it.
+				continue
+			}
+		}
+		return true, true
+	}
+
+	// Guard 2a: ConversationService reports ErrNotFound for ephemeral `/btw` while siblings resolve.
+	if ac != nil {
+		cctx, ccancel := context.WithTimeout(ctx, time.Second)
+		_, err := ac.GetConversation(cctx, p.ConversationID)
+		ccancel()
+		if errors.Is(err, agy.ErrNotFound) {
+			for _, sib := range siblings {
+				sctx, scancel := context.WithTimeout(ctx, time.Second)
+				_, sibErr := ac.GetConversation(sctx, sib.convID)
+				scancel()
+				if sibErr == nil {
+					return true, !deferOnly
+				}
+			}
+		}
+	}
+
+	// Guard 2b: Filesystem fallback when LS address/token isn't available — ephemeral `/btw` has
+	// no `<appDataDir>/conversations/<convID>.db` whereas persisted siblings do.
+	hasConvDir, dbExists := agy.ConversationDBStatus(p.TranscriptPath, p.ConversationID)
+	if hasConvDir && !dbExists {
+		for _, sib := range siblings {
+			if sibHasDir, sibExists := agy.ConversationDBStatus(sib.transcriptPath, sib.convID); sibHasDir && sibExists {
+				return true, !deferOnly
+			}
+		}
+	}
+
+	return false, false
 }
 
 func (d *Daemon) tryBindExternal(ctx context.Context, p HookPayload, cwd string) (*SessionRuntime, bool) {
@@ -732,7 +914,7 @@ func (d *Daemon) tryBindExternal(ctx context.Context, p HookPayload, cwd string)
 	}
 	if existing, _ := d.store.GetSession(p.ConversationID); existing != nil {
 		changed := false
-		if p.CallerPID > 0 && existing.OwnerPID == 0 {
+		if p.CallerPID > 0 && existing.OwnerPID != p.CallerPID {
 			existing.OwnerPID = p.CallerPID
 			changed = true
 		}
@@ -743,7 +925,9 @@ func (d *Daemon) tryBindExternal(ctx context.Context, p HookPayload, cwd string)
 		if changed {
 			_ = d.store.SaveSession(existing)
 		}
-		return d.getOrStartRuntime(existing), false
+		sr := d.getOrStartRuntime(existing)
+		sr.refreshMetadata(p.CallerPID, p.TranscriptPath)
+		return sr, false
 	}
 
 	dir := strings.TrimSpace(p.ExternalMountDir)
@@ -787,17 +971,29 @@ func (d *Daemon) tryBindExternal(ctx context.Context, p HookPayload, cwd string)
 	return d.getOrStartRuntime(sb), true
 }
 
-func (d *Daemon) tryBindSubagent(ctx context.Context, p HookPayload, cwd string) *SessionRuntime {
-	if d.agyClient == nil || d.deltaClient == nil {
-		return nil
+func (d *Daemon) tryBindSubagent(ctx context.Context, p HookPayload, cwd string) (sr *SessionRuntime, skipNonPrimary bool) {
+	ac := d.agyClientForHook(p)
+	if ac == nil || d.deltaClient == nil {
+		return nil, false
 	}
-	conv, err := d.agyClient.GetConversation(ctx, p.ConversationID)
-	if err != nil || conv == nil || conv.Metadata.ParentConversationID == "" {
-		return nil
+	cctx, ccancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	conv, err := ac.GetConversation(cctx, p.ConversationID)
+	ccancel()
+	if err != nil || conv == nil {
+		return nil, false
+	}
+	for _, tag := range conv.Metadata.Tags {
+		switch strings.ToLower(strings.TrimSpace(tag)) {
+		case "btw", "ephemeral", "side_question":
+			return nil, true
+		}
+	}
+	if conv.Metadata.ParentConversationID == "" {
+		return nil, false
 	}
 	parentSess, err := d.store.GetSession(conv.Metadata.ParentConversationID)
 	if err != nil || parentSess == nil || parentSess.ThreadID == "" {
-		return nil
+		return nil, false
 	}
 
 	isolated := cwd != "" && parentSess.CheckoutDir != "" && filepath.Clean(cwd) != filepath.Clean(parentSess.CheckoutDir)
@@ -814,7 +1010,7 @@ func (d *Daemon) tryBindSubagent(ctx context.Context, p HookPayload, cwd string)
 		IsolatedWorktrees: isolated,
 	})
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	ref := res.Reference
 	if ref == "" {
@@ -848,7 +1044,7 @@ func (d *Daemon) tryBindSubagent(ctx context.Context, p HookPayload, cwd string)
 		LastActivityAt:       time.Now().UTC(),
 	}
 	_ = d.store.SaveSession(sb)
-	return d.getOrStartRuntime(sb)
+	return d.getOrStartRuntime(sb), false
 }
 
 func (d *Daemon) tryAutoSyncRepo(ctx context.Context, p HookPayload, cwd string) *SessionRuntime {

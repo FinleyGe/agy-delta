@@ -70,6 +70,12 @@ func RunWithClient(ctx context.Context, eventFlag string, r io.Reader, w io.Writ
 			payload.ExternalManagedMount = true
 		}
 	}
+	if payload.AgyLSAddress == "" {
+		payload.AgyLSAddress = strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS"))
+	}
+	if payload.AgyCSRFToken == "" {
+		payload.AgyCSRFToken = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN"))
+	}
 
 	timeout := 4 * time.Second
 	if payload.HookEventName == "SessionStart" {

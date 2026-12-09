@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,9 @@ import (
 	"strings"
 	"time"
 )
+
+// ErrNotFound indicates Antigravity's ConversationService has no persisted conversation for the requested ID (e.g. ephemeral /btw).
+var ErrNotFound = errors.New("antigravity conversation not found")
 
 // Conversation represents metadata returned by Antigravity's ConversationService/GetConversation.
 type Conversation struct {
@@ -42,11 +46,11 @@ type Client struct {
 	HTTPClient *http.Client
 }
 
-// NewClientFromEnv constructs a Client using ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN.
-// Returns (nil, nil) if the environment variables are not present.
-func NewClientFromEnv() *Client {
-	addr := strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS"))
-	token := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN"))
+// NewClient constructs a Client from an explicit LS address and CSRF token.
+// Returns nil if either value is empty.
+func NewClient(addr, csrfToken string) *Client {
+	addr = strings.TrimSpace(addr)
+	token := strings.TrimSpace(csrfToken)
 	if addr == "" || token == "" {
 		return nil
 	}
@@ -54,9 +58,15 @@ func NewClientFromEnv() *Client {
 		Address:   addr,
 		CSRFToken: token,
 		HTTPClient: &http.Client{
-			Timeout: 3 * time.Second,
+			Timeout: 1500 * time.Millisecond,
 		},
 	}
+}
+
+// NewClientFromEnv constructs a Client using ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN.
+// Returns nil if the environment variables are not present.
+func NewClientFromEnv() *Client {
+	return NewClient(os.Getenv("ANTIGRAVITY_LS_ADDRESS"), os.Getenv("ANTIGRAVITY_CSRF_TOKEN"))
 }
 
 // GetConversation calls ConversationService/GetConversation for convID.
@@ -97,7 +107,17 @@ func (c *Client) GetConversation(ctx context.Context, convID string) (*Conversat
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("ConversationService/GetConversation HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		msg := strings.TrimSpace(string(body))
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, msg)
+		}
+		var errEnv struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(body, &errEnv) == nil && strings.EqualFold(strings.TrimSpace(errEnv.Code), "not_found") {
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, msg)
+		}
+		return nil, fmt.Errorf("ConversationService/GetConversation HTTP %d: %s", resp.StatusCode, msg)
 	}
 
 	var conv Conversation
@@ -139,4 +159,33 @@ func DiscoverTranscriptPath(convID string) string {
 		}
 	}
 	return ""
+}
+
+// ConversationDBStatus inspects the Antigravity app data directory derived from transcriptPath
+// (`<appDataDir>/brain/<convID>/...`) and checks whether `<appDataDir>/conversations` exists
+// and contains `<convID>.db`. Ephemeral conversations (such as `/btw`) have no persisted `.db` file.
+func ConversationDBStatus(transcriptPath, convID string) (hasConvDir bool, dbExists bool) {
+	id := strings.TrimSpace(convID)
+	tp := strings.TrimSpace(transcriptPath)
+	if id == "" || tp == "" || strings.ContainsAny(id, `/\`) || id == "." || id == ".." {
+		return false, false
+	}
+	cur := filepath.Clean(tp)
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false, false
+		}
+		if filepath.Base(cur) == id && filepath.Base(parent) == "brain" {
+			appDataDir := filepath.Dir(parent)
+			convDir := filepath.Join(appDataDir, "conversations")
+			info, err := os.Stat(convDir)
+			if err != nil || !info.IsDir() {
+				return false, false
+			}
+			_, dbErr := os.Stat(filepath.Join(convDir, id+".db"))
+			return true, dbErr == nil
+		}
+		cur = parent
+	}
 }

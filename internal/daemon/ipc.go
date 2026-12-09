@@ -58,6 +58,11 @@ type HookPayload struct {
 	ExternalMountDir     string `json:"externalMountDir,omitempty"`
 	ExternalNodeID       string `json:"externalNodeId,omitempty"`
 	ExternalManagedMount bool   `json:"externalManagedMount,omitempty"`
+
+	// Antigravity Language Server connection metadata forwarded per-hook so the shared daemon
+	// can query ConversationService for the exact calling `agy` instance.
+	AgyLSAddress string `json:"agyLsAddress,omitempty"`
+	AgyCSRFToken string `json:"agyCsrfToken,omitempty"`
 }
 
 // InjectSystemMessage is the nested systemMessage shape required by Antigravity hooks.
@@ -139,7 +144,7 @@ type SetupRequest struct {
 
 // DaemonAPIVersion is bumped whenever daemon IPC routes or payload contracts change.
 // Clients automatically replace a running daemon reporting a lower api_version.
-const DaemonAPIVersion = 10
+const DaemonAPIVersion = 12
 
 // HealthResponse is returned by GET /health on the daemon Unix socket.
 type HealthResponse struct {

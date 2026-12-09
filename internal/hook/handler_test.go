@@ -105,6 +105,8 @@ func TestHookForwardsDeltaMuxAttachEnv(t *testing.T) {
 	t.Setenv("WT_DIR", "/tmp/delta-mux-wt")
 	t.Setenv("DELTA_MUX_NODE_ID", "node_env_1")
 	t.Setenv("DELTA_MUX_MANAGED_MOUNT", "1")
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:56341")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-tok-1")
 
 	var out bytes.Buffer
 	err := RunWithClient(context.Background(), "SessionStart", strings.NewReader(`{"conversationId":"conv-mux-1","hookEventName":"SessionStart","cwd":"/tmp/delta-mux-wt"}`), &out, t.TempDir(), "", ipc, false)
@@ -115,8 +117,10 @@ func TestHookForwardsDeltaMuxAttachEnv(t *testing.T) {
 		got.ExternalWorktreeRef != "wt_ref_env_1" ||
 		got.ExternalMountDir != "/tmp/delta-mux-wt" ||
 		got.ExternalNodeID != "node_env_1" ||
-		!got.ExternalManagedMount {
-		t.Fatalf("expected delta-mux attach fields forwarded, got %+v", got)
+		!got.ExternalManagedMount ||
+		got.AgyLSAddress != "127.0.0.1:56341" ||
+		got.AgyCSRFToken != "csrf-tok-1" {
+		t.Fatalf("expected delta-mux attach and agy LS fields forwarded, got %+v", got)
 	}
 
 	// When DELTA_MUX_MANAGED_MOUNT is unset/0, ExternalManagedMount must remain false.

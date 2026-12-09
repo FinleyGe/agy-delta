@@ -20,6 +20,7 @@ import (
 
 	"github.com/finleyge/agy-delta/internal/agy"
 	"github.com/finleyge/agy-delta/internal/delta"
+	"github.com/finleyge/agy-delta/internal/protocol"
 	"github.com/finleyge/agy-delta/internal/remote"
 	"github.com/finleyge/agy-delta/internal/store"
 )
@@ -799,5 +800,898 @@ func TestBuildRemoteInjectStepsChunking(t *testing.T) {
 	// 4. Empty rows with non-empty header returns nil.
 	if got := buildRemoteInjectSteps([]remote.RenderedRow{{ID: "empty", Text: "   \n\t "}}, "Header"); got != nil {
 		t.Fatalf("expected nil for empty rows, got %+v", got)
+	}
+}
+
+func buildBtwTestFakeDelta(t *testing.T, callLog, appendLog string) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "delta")
+	script := `#!/bin/sh
+if [ "$1" = "--json" ]; then
+  shift
+fi
+printf '%s\n' "$*" >> "` + callLog + `"
+case "$1 $2" in
+  "thread contract")
+    echo '{"operation":"contract","min":8,"max":13}'
+    exit 0
+    ;;
+  "thread create")
+    if printf '%s' "$*" | grep -q -- "--parent"; then
+      echo '{"thread_id":"thread_child_1","reference":"ref_child_1"}'
+    else
+      echo '{"thread_id":"th_main_1","url":"https://delta.dev/join/th_main_1"}'
+    fi
+    exit 0
+    ;;
+  "thread status")
+    echo '{"operation":"status","thread_id":"th_mux_1","url":"https://delta.dev/join/th_mux_1","visibility":"organization","access":{"state":"granted","is_owner":true},"producer":{"source":"antigravity","external_id":"conv-main","next_sequence":1,"turn":null}}'
+    exit 0
+    ;;
+  "thread append")
+    shift 2
+    THREAD="$1"
+    while IFS= read -r line; do
+      printf '%s\n' "$line" >> "` + appendLog + `"
+      seq=$(printf '%s' "$line" | sed -n 's/.*"sequence":\([0-9]*\).*/\1/p')
+      next=$((seq + 1))
+      echo "{\"operation\":\"appended\",\"thread_id\":\"$THREAD\",\"sequence\":$seq,\"next_sequence\":$next,\"duplicate\":false,\"version\":\"v1\",\"disposition\":\"recorded\",\"turn_sequence\":null}"
+    done
+    exit 0
+    ;;
+  "thread watch")
+    echo '{"type":"ready","thread_id":"th_mux_1","producer":{"source":"antigravity","external_id":"conv-main","next_sequence":1,"turn":null}}'
+    echo '{"type":"live"}'
+    sleep 5 &
+    SPID=$!
+    trap "kill $SPID 2>/dev/null; exit 0" TERM INT
+    wait $SPID
+    exit 0
+    ;;
+  *)
+    echo '{"ok":true}'
+    exit 0
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func TestBtwMidTurnDoesNotInterruptActiveThread(t *testing.T) {
+	dataDir := t.TempDir()
+	workDir := t.TempDir()
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+	appendLog := filepath.Join(t.TempDir(), "appends.jsonl")
+
+	dc, err := delta.NewClient(buildBtwTestFakeDelta(t, callLog, appendLog))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-antigravity-csrf-token") != "tok-btw" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var req map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		cid := req["conversationId"]
+		if cid == "conv-btw" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"not_found","message":"trajectory conv-btw not found"}`))
+			return
+		}
+		parent := ""
+		if cid == "conv-sub" {
+			parent = "conv-main"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": cid,
+			"metadata": map[string]any{
+				"parentConversationId": parent,
+			},
+			"annotations": map[string]any{"title": cid},
+			"state":       map[string]any{"runState": "RUN_STATE_RUNNING"},
+		})
+	}))
+	defer lsSrv.Close()
+	lsAddr := strings.TrimPrefix(lsSrv.URL, "http://")
+
+	d, err := New(Config{
+		DataDir:     dataDir,
+		DeltaClient: dc,
+		IdleTTL:     time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	defer d.Shutdown()
+
+	ipc := &IPCClient{
+		DataDir: dataDir,
+		HTTP: &http.Client{
+			Transport: handlerTransport{h: d.Handler()},
+			Timeout:   5 * time.Second,
+		},
+	}
+	ctx := context.Background()
+
+	trMain := filepath.Join(t.TempDir(), "main_transcript.jsonl")
+	_ = os.WriteFile(trMain, []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nImplement resume\n</USER_REQUEST>"}`+"\n"), 0o644)
+
+	// 1. Main conversation attaches and enters an active turn.
+	var resp HookResponse
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID:       "conv-main",
+		HookEventName:        "SessionStart",
+		Cwd:                  workDir,
+		CallerPID:            4242,
+		TranscriptPath:       trMain,
+		ExternalThreadID:     "th_mux_1",
+		ExternalMountDir:     workDir,
+		ExternalManagedMount: true,
+		AgyLSAddress:         lsAddr,
+		AgyCSRFToken:         "tok-btw",
+	}, &resp); err != nil {
+		t.Fatalf("main SessionStart: %v", err)
+	}
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-main",
+		HookEventName:  "PreInvocation",
+		LastUserInput:  "Implement resume",
+		CallerPID:      4242,
+		TranscriptPath: trMain,
+		Cwd:            workDir,
+		AgyLSAddress:   lsAddr,
+		AgyCSRFToken:   "tok-btw",
+	}, &resp); err != nil {
+		t.Fatalf("main PreInvocation: %v", err)
+	}
+
+	srMain := d.getRuntime("conv-main")
+	if srMain == nil {
+		t.Fatal("expected conv-main runtime")
+	}
+	srMain.mu.Lock()
+	if srMain.binding.ActiveTurnSeq == nil {
+		srMain.mu.Unlock()
+		t.Fatal("expected conv-main to have an active turn")
+	}
+	srMain.mu.Unlock()
+
+	// 2. User runs /btw inside the same agy process (same CallerPID, same external mount env).
+	trBtw := filepath.Join(t.TempDir(), "btw_transcript.jsonl")
+	_ = os.WriteFile(trBtw, []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n/btw how does lock work?\n</USER_REQUEST>"}`+"\n"), 0o644)
+
+	for _, payload := range []HookPayload{
+		{
+			ConversationID:       "conv-btw",
+			HookEventName:        "SessionStart",
+			Cwd:                  workDir,
+			CallerPID:            4242,
+			TranscriptPath:       trBtw,
+			ExternalThreadID:     "th_mux_1",
+			ExternalMountDir:     workDir,
+			ExternalManagedMount: true,
+			AgyLSAddress:         lsAddr,
+			AgyCSRFToken:         "tok-btw",
+		},
+		{
+			ConversationID:       "conv-btw",
+			HookEventName:        "PreInvocation",
+			LastUserInput:        "how does lock work?",
+			Cwd:                  workDir,
+			CallerPID:            4242,
+			TranscriptPath:       trBtw,
+			ExternalThreadID:     "th_mux_1",
+			ExternalMountDir:     workDir,
+			ExternalManagedMount: true,
+			AgyLSAddress:         lsAddr,
+			AgyCSRFToken:         "tok-btw",
+		},
+		{
+			ConversationID: "conv-btw",
+			HookEventName:  "PreToolUse",
+			CallerPID:      4242,
+			ToolCall:       &ToolCallPayload{ID: "tc-btw-1", Name: "edit_file"},
+			TranscriptPath: trBtw,
+			AgyLSAddress:   lsAddr,
+			AgyCSRFToken:   "tok-btw",
+		},
+		{
+			ConversationID: "conv-btw",
+			HookEventName:  "PostToolUse",
+			CallerPID:      4242,
+			ToolCall:       &ToolCallPayload{ID: "tc-btw-1", Name: "edit_file"},
+			TranscriptPath: trBtw,
+			AgyLSAddress:   lsAddr,
+			AgyCSRFToken:   "tok-btw",
+		},
+		{
+			ConversationID: "conv-btw",
+			HookEventName:  "PostInvocation",
+			CallerPID:      4242,
+			TranscriptPath: trBtw,
+			AgyLSAddress:   lsAddr,
+			AgyCSRFToken:   "tok-btw",
+		},
+		{
+			ConversationID: "conv-btw",
+			HookEventName:  "Stop",
+			CallerPID:      4242,
+			TranscriptPath: trBtw,
+			AgyLSAddress:   lsAddr,
+			AgyCSRFToken:   "tok-btw",
+		},
+		{
+			ConversationID: "conv-btw",
+			HookEventName:  "SessionEnd",
+			CallerPID:      4242,
+			TranscriptPath: trBtw,
+			AgyLSAddress:   lsAddr,
+			AgyCSRFToken:   "tok-btw",
+		},
+	} {
+		var r HookResponse
+		if err := ipc.PostJSON(ctx, "/api/hook", payload, &r); err != nil {
+			t.Fatalf("btw %s: %v", payload.HookEventName, err)
+		}
+		if payload.HookEventName == "PreToolUse" && r.Decision != "allow" {
+			t.Fatalf("expected btw PreToolUse decision allow, got %+v", r)
+		}
+	}
+
+	if sb, _ := d.store.GetSession("conv-btw"); sb != nil {
+		t.Fatalf("expected conv-btw not persisted in store, got %+v", sb)
+	}
+	if d.getRuntime("conv-btw") != nil {
+		t.Fatal("expected conv-btw to have no active runtime")
+	}
+
+	// 3. Real subagent inside the same agy process MUST still bind as a child thread!
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-sub",
+		HookEventName:  "SessionStart",
+		Cwd:            workDir,
+		CallerPID:      4242,
+		AgyLSAddress:   lsAddr,
+		AgyCSRFToken:   "tok-btw",
+	}, &resp); err != nil {
+		t.Fatalf("subagent SessionStart: %v", err)
+	}
+	sbSub, err := d.store.GetSession("conv-sub")
+	if err != nil || sbSub == nil || sbSub.ThreadID != "thread_child_1" || sbSub.ParentConversationID != "conv-main" {
+		t.Fatalf("expected real subagent conv-sub bound to child thread, got sb=%+v err=%v", sbSub, err)
+	}
+
+	// 4. Main conversation remains active, unsuperseded, and finishes cleanly on Stop.
+	srMain.mu.Lock()
+	if srMain.binding.Superseded || srMain.binding.ActiveTurnSeq == nil {
+		srMain.mu.Unlock()
+		t.Fatalf("expected conv-main turn still active and unsuperseded: %+v", srMain.binding)
+	}
+	srMain.mu.Unlock()
+
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-main",
+		HookEventName:  "Stop",
+		CallerPID:      4242,
+		TranscriptPath: trMain,
+	}, &resp); err != nil {
+		t.Fatalf("main Stop: %v", err)
+	}
+
+	time.Sleep(150 * time.Millisecond)
+	callsBytes, err := os.ReadFile(callLog)
+	if err != nil {
+		t.Fatalf("read call log: %v", err)
+	}
+	if strings.Contains(string(callsBytes), "conv-btw") {
+		t.Fatalf("expected zero Delta CLI calls for conv-btw, got:\n%s", string(callsBytes))
+	}
+	appendedBytes, _ := os.ReadFile(appendLog)
+	if strings.Contains(string(appendedBytes), "how does lock work?") {
+		t.Fatalf("expected btw prompt never appended to Delta thread, got:\n%s", string(appendedBytes))
+	}
+	if !strings.Contains(string(appendedBytes), "Implement resume") {
+		t.Fatalf("expected main prompt appended to Delta thread, got:\n%s", string(appendedBytes))
+	}
+}
+
+func TestBtwIdleTurnEphemeralSkippedAndNewPersistedConvBinds(t *testing.T) {
+	dataDir := t.TempDir()
+	workDir := t.TempDir()
+	appData := t.TempDir()
+	convDir := filepath.Join(appData, "conversations")
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+	appendLog := filepath.Join(t.TempDir(), "appends.jsonl")
+	dc, err := delta.NewClient(buildBtwTestFakeDelta(t, callLog, appendLog))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeTranscript := func(cid, text string) string {
+		p := filepath.Join(appData, "brain", cid, ".system_generated", "logs", "transcript_full.jsonl")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		line := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n` + text + `\n</USER_REQUEST>"}` + "\n"
+		if err := os.WriteFile(p, []byte(line), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	markPersisted := func(cid string) {
+		if err := os.WriteFile(filepath.Join(convDir, cid+".db"), []byte("sqlite"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	trMain := makeTranscript("conv-main", "Main question")
+	markPersisted("conv-main")
+	trBtwIdle := makeTranscript("conv-btw-idle", "Side question")
+	// Note: NO .db file for conv-btw-idle!
+	trNew := makeTranscript("conv-new", "Brand new persisted chat")
+	markPersisted("conv-new")
+
+	d, err := New(Config{
+		DataDir:     dataDir,
+		DeltaClient: dc,
+		IdleTTL:     time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	defer d.Shutdown()
+
+	ipc := &IPCClient{
+		DataDir: dataDir,
+		HTTP: &http.Client{
+			Transport: handlerTransport{h: d.Handler()},
+			Timeout:   5 * time.Second,
+		},
+	}
+	ctx := context.Background()
+
+	// 1. Main conversation runs and finishes its turn (now idle).
+	var resp HookResponse
+	for _, ev := range []HookPayload{
+		{
+			ConversationID:       "conv-main",
+			HookEventName:        "SessionStart",
+			Cwd:                  workDir,
+			CallerPID:            5151,
+			TranscriptPath:       trMain,
+			ExternalThreadID:     "th_mux_1",
+			ExternalMountDir:     workDir,
+			ExternalManagedMount: true,
+		},
+		{
+			ConversationID: "conv-main",
+			HookEventName:  "PreInvocation",
+			LastUserInput:  "Main question",
+			Cwd:            workDir,
+			CallerPID:      5151,
+			TranscriptPath: trMain,
+		},
+		{
+			ConversationID: "conv-main",
+			HookEventName:  "Stop",
+			Cwd:            workDir,
+			CallerPID:      5151,
+			TranscriptPath: trMain,
+		},
+	} {
+		if err := ipc.PostJSON(ctx, "/api/hook", ev, &resp); err != nil {
+			t.Fatalf("main %s: %v", ev.HookEventName, err)
+		}
+	}
+
+	// 2. Idle /btw without .db file (and no LS env) is skipped by filesystem fallback.
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID:       "conv-btw-idle",
+		HookEventName:        "SessionStart",
+		Cwd:                  workDir,
+		CallerPID:            5151,
+		TranscriptPath:       trBtwIdle,
+		ExternalThreadID:     "th_mux_1",
+		ExternalMountDir:     workDir,
+		ExternalManagedMount: true,
+	}, &resp); err != nil {
+		t.Fatalf("btw idle SessionStart: %v", err)
+	}
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID:       "conv-btw-idle",
+		HookEventName:        "PreInvocation",
+		LastUserInput:        "Side question",
+		Cwd:                  workDir,
+		CallerPID:            5151,
+		TranscriptPath:       trBtwIdle,
+		ExternalThreadID:     "th_mux_1",
+		ExternalMountDir:     workDir,
+		ExternalManagedMount: true,
+	}, &resp); err != nil {
+		t.Fatalf("btw idle PreInvocation: %v", err)
+	}
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-btw-idle",
+		HookEventName:  "PreToolUse",
+		CallerPID:      5151,
+		ToolCall:       &ToolCallPayload{ID: "tc-idle", Name: "read_file"},
+	}, &resp); err != nil || resp.Decision != "allow" {
+		t.Fatalf("btw idle PreToolUse: err=%v resp=%+v", err, resp)
+	}
+	if sb, _ := d.store.GetSession("conv-btw-idle"); sb != nil {
+		t.Fatalf("expected conv-btw-idle not bound, got %+v", sb)
+	}
+
+	// 3. Idle /btw detected via ConversationService ErrNotFound (even without transcript path).
+	lsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req["conversationId"] == "conv-btw-api" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"not_found","message":"missing"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    req["conversationId"],
+			"state": map[string]any{"runState": "RUN_STATE_IDLE"},
+		})
+	}))
+	defer lsSrv.Close()
+	lsAddr := strings.TrimPrefix(lsSrv.URL, "http://")
+
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID:       "conv-btw-api",
+		HookEventName:        "SessionStart",
+		Cwd:                  workDir,
+		CallerPID:            5151,
+		ExternalThreadID:     "th_mux_1",
+		ExternalMountDir:     workDir,
+		ExternalManagedMount: true,
+		AgyLSAddress:         lsAddr,
+		AgyCSRFToken:         "tok",
+	}, &resp); err != nil {
+		t.Fatalf("btw api SessionStart: %v", err)
+	}
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID:       "conv-btw-api",
+		HookEventName:        "PreInvocation",
+		LastUserInput:        "API btw",
+		Cwd:                  workDir,
+		CallerPID:            5151,
+		ExternalThreadID:     "th_mux_1",
+		ExternalMountDir:     workDir,
+		ExternalManagedMount: true,
+		AgyLSAddress:         lsAddr,
+		AgyCSRFToken:         "tok",
+	}, &resp); err != nil {
+		t.Fatalf("btw api PreInvocation: %v", err)
+	}
+	if sb, _ := d.store.GetSession("conv-btw-api"); sb != nil {
+		t.Fatalf("expected conv-btw-api not bound, got %+v", sb)
+	}
+
+	// 4. A real new persisted conversation (with .db) in the same agy process MUST still bind cleanly!
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID:       "conv-new",
+		HookEventName:        "SessionStart",
+		Cwd:                  workDir,
+		CallerPID:            5151,
+		TranscriptPath:       trNew,
+		ExternalThreadID:     "th_mux_1",
+		ExternalMountDir:     workDir,
+		ExternalManagedMount: true,
+		AgyLSAddress:         lsAddr,
+		AgyCSRFToken:         "tok",
+	}, &resp); err != nil {
+		t.Fatalf("conv-new SessionStart: %v", err)
+	}
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-new",
+		HookEventName:  "PreInvocation",
+		LastUserInput:  "Brand new persisted chat",
+		Cwd:            workDir,
+		CallerPID:      5151,
+		TranscriptPath: trNew,
+		AgyLSAddress:   lsAddr,
+		AgyCSRFToken:   "tok",
+	}, &resp); err != nil {
+		t.Fatalf("conv-new PreInvocation: %v", err)
+	}
+	if sb, _ := d.store.GetSession("conv-new"); sb == nil || sb.ThreadID != "th_mux_1" {
+		t.Fatalf("expected real new persisted conversation conv-new bound to th_mux_1, got %+v", sb)
+	}
+}
+
+func TestSupersededTurnRecoversOnStopAndNextTurn(t *testing.T) {
+	dataDir := t.TempDir()
+	workDir := t.TempDir()
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+	appendLog := filepath.Join(t.TempDir(), "appends.jsonl")
+
+	dc, err := delta.NewClient(buildBtwTestFakeDelta(t, callLog, appendLog))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(Config{
+		DataDir:     dataDir,
+		DeltaClient: dc,
+		IdleTTL:     time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	defer d.Shutdown()
+
+	ipc := &IPCClient{
+		DataDir: dataDir,
+		HTTP: &http.Client{
+			Transport: handlerTransport{h: d.Handler()},
+			Timeout:   5 * time.Second,
+		},
+	}
+	ctx := context.Background()
+
+	trPath := filepath.Join(t.TempDir(), "transcript.jsonl")
+	_ = os.WriteFile(trPath, []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nFirst turn\n</USER_REQUEST>"}`+"\n"), 0o644)
+
+	var resp HookResponse
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID:       "conv-main",
+		HookEventName:        "SessionStart",
+		Cwd:                  workDir,
+		CallerPID:            6060,
+		TranscriptPath:       trPath,
+		ExternalThreadID:     "th_mux_1",
+		ExternalMountDir:     workDir,
+		ExternalManagedMount: true,
+	}, &resp); err != nil {
+		t.Fatalf("SessionStart: %v", err)
+	}
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-main",
+		HookEventName:  "PreInvocation",
+		InvocationNum:  0,
+		LastUserInput:  "First turn",
+		TranscriptPath: trPath,
+		CallerPID:      6060,
+	}, &resp); err != nil {
+		t.Fatalf("turn 1 PreInvocation: %v", err)
+	}
+
+	// Simulate turn 1 becoming superseded while in-flight, plus an aborted assistant step in transcript.
+	sr := d.getRuntime("conv-main")
+	sr.mu.Lock()
+	seq := *sr.binding.ActiveTurnSeq
+	sr.mu.Unlock()
+	sr.handleWatchEvent(delta.WatchEvent{Type: "producer.turn", Sequence: seq, Status: "superseded"})
+
+	f, err := os.OpenFile(trPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"ABORTED_STEP_SHOULD_NOT_UPLOAD"}` + "\n")
+	_ = f.Close()
+
+	// Mid-turn PreToolUse & PreInvocation still block while turn 1 is active/superseded.
+	var denied HookResponse
+	_ = ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-main",
+		HookEventName:  "PreToolUse",
+		ToolCall:       &ToolCallPayload{ID: "tc-1", Name: "run_command"},
+		TranscriptPath: trPath,
+	}, &denied)
+	if denied.Decision != "deny" {
+		t.Fatalf("expected PreToolUse deny while superseded, got %+v", denied)
+	}
+
+	var termResp HookResponse
+	_ = ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-main",
+		HookEventName:  "PreInvocation",
+		InvocationNum:  1,
+		LastUserInput:  "First turn",
+		TranscriptPath: trPath,
+	}, &termResp)
+	if termResp.TerminationBehavior != "terminate" {
+		t.Fatalf("expected mid-turn PreInvocation terminate while superseded, got %+v", termResp)
+	}
+
+	// Stop clears Superseded and skips aborted transcript steps without sending state_update("idle").
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-main",
+		HookEventName:  "Stop",
+		TranscriptPath: trPath,
+	}, &resp); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	sr.mu.Lock()
+	if sr.binding.Superseded || sr.binding.ActiveTurnSeq != nil || sr.binding.LastStepIndex != 1 {
+		sr.mu.Unlock()
+		t.Fatalf("expected Superseded cleared and LastStepIndex advanced to 1 on Stop, got %+v", sr.binding)
+	}
+	sr.mu.Unlock()
+
+	// Turn 2 succeeds normally!
+	f, err = os.OpenFile(trPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nSecond turn\n</USER_REQUEST>"}` + "\n")
+	_ = f.Close()
+
+	var turn2Pre HookResponse
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-main",
+		HookEventName:  "PreInvocation",
+		InvocationNum:  0,
+		LastUserInput:  "Second turn",
+		TranscriptPath: trPath,
+		CallerPID:      6060,
+	}, &turn2Pre); err != nil {
+		t.Fatalf("turn 2 PreInvocation: %v", err)
+	}
+	if turn2Pre.TerminationBehavior == "terminate" {
+		t.Fatalf("expected turn 2 not terminated, got %+v", turn2Pre)
+	}
+
+	var turn2Tool HookResponse
+	_ = ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-main",
+		HookEventName:  "PreToolUse",
+		ToolCall:       &ToolCallPayload{ID: "tc-2", Name: "read_file"},
+		TranscriptPath: trPath,
+	}, &turn2Tool)
+	if turn2Tool.Decision != "allow" {
+		t.Fatalf("expected turn 2 PreToolUse allow, got %+v", turn2Tool)
+	}
+	_ = ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-main",
+		HookEventName:  "Stop",
+		TranscriptPath: trPath,
+	}, &resp)
+
+	// Also verify recovery when Stop was missed (e.g. persisted Superseded=true loaded across restart).
+	sr.mu.Lock()
+	sr.binding.Superseded = true
+	sr.lastTurnPrompt = ""
+	_ = d.store.SaveSession(sr.binding)
+	sr.mu.Unlock()
+
+	var turn3Pre HookResponse
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-main",
+		HookEventName:  "PreInvocation",
+		InvocationNum:  0,
+		LastUserInput:  "继续",
+		TranscriptPath: trPath,
+		CallerPID:      6060,
+	}, &turn3Pre); err != nil {
+		t.Fatalf("turn 3 PreInvocation: %v", err)
+	}
+	if turn3Pre.TerminationBehavior == "terminate" {
+		t.Fatalf("expected new user turn after missed Stop to clear Superseded, got %+v", turn3Pre)
+	}
+	sr.mu.Lock()
+	if sr.binding.Superseded {
+		sr.mu.Unlock()
+		t.Fatal("expected Superseded cleared on turn 3")
+	}
+	sr.mu.Unlock()
+
+	// Even if Turn 3 is superseded AND Stop is missed while sr.lastTurnPrompt == "继续",
+	// a new Turn 4 with the SAME prompt ("继续") at InvocationNum=0 must still recover.
+	sr.mu.Lock()
+	sr.binding.Superseded = true
+	sr.binding.ActiveTurnSeq = nil
+	sr.lastTurnPrompt = "继续"
+	_ = d.store.SaveSession(sr.binding)
+	sr.mu.Unlock()
+
+	var turn4Pre HookResponse
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-main",
+		HookEventName:  "PreInvocation",
+		InvocationNum:  0,
+		LastUserInput:  "继续",
+		TranscriptPath: trPath,
+		CallerPID:      6060,
+	}, &turn4Pre); err != nil {
+		t.Fatalf("turn 4 PreInvocation: %v", err)
+	}
+	if turn4Pre.TerminationBehavior == "terminate" {
+		t.Fatalf("expected repeated prompt on new turn to clear Superseded, got %+v", turn4Pre)
+	}
+
+	time.Sleep(150 * time.Millisecond)
+	appendedBytes, err := os.ReadFile(appendLog)
+	if err != nil {
+		t.Fatalf("read append log: %v", err)
+	}
+	appended := string(appendedBytes)
+	if strings.Contains(appended, "ABORTED_STEP_SHOULD_NOT_UPLOAD") {
+		t.Fatalf("aborted superseded step must not be uploaded, got:\n%s", appended)
+	}
+	if !strings.Contains(appended, "Second turn") || !strings.Contains(appended, "继续") {
+		t.Fatalf("expected turn 2 and turn 3 user messages uploaded, got:\n%s", appended)
+	}
+}
+
+func TestStaleFencedOutboxReceiptDoesNotKillNextTurn(t *testing.T) {
+	dataDir := t.TempDir()
+	workDir := t.TempDir()
+	appendLog := filepath.Join(t.TempDir(), "appends.jsonl")
+
+	fakeBin := filepath.Join(t.TempDir(), "delta")
+	script := `#!/bin/sh
+if [ "$1" = "--json" ]; then
+  shift
+fi
+case "$1 $2" in
+  "thread contract")
+    echo '{"operation":"contract","min":8,"max":13}'
+    exit 0
+    ;;
+  "thread status")
+    echo '{"operation":"status","thread_id":"th_mux_1","visibility":"organization","access":{"state":"granted","is_owner":true},"producer":{"source":"antigravity","external_id":"conv-stale-fence","next_sequence":1,"turn":null}}'
+    exit 0
+    ;;
+  "thread append")
+    shift 2
+    THREAD="$1"
+    while IFS= read -r line; do
+      printf '%s\n' "$line" >> "` + appendLog + `"
+      seq=$(printf '%s' "$line" | sed -n 's/.*"sequence":\([0-9]*\).*/\1/p')
+      next=$((seq + 1))
+      tseq=$(printf '%s' "$line" | sed -n 's/.*"turnSequence":\([0-9]*\).*/\1/p')
+      if [ "$tseq" = "1" ]; then
+        echo "{\"operation\":\"appended\",\"thread_id\":\"$THREAD\",\"sequence\":$seq,\"next_sequence\":$next,\"duplicate\":false,\"version\":\"v1\",\"disposition\":\"fenced\",\"turn_sequence\":1}"
+      else
+        if [ -z "$tseq" ]; then tseq="null"; fi
+        echo "{\"operation\":\"appended\",\"thread_id\":\"$THREAD\",\"sequence\":$seq,\"next_sequence\":$next,\"duplicate\":false,\"version\":\"v1\",\"disposition\":\"recorded\",\"turn_sequence\":$tseq}"
+      fi
+    done
+    exit 0
+    ;;
+  "thread watch")
+    echo '{"type":"ready","thread_id":"th_mux_1","producer":{"source":"antigravity","external_id":"conv-stale-fence","next_sequence":1,"turn":null}}'
+    echo '{"type":"live"}'
+    sleep 5 &
+    SPID=$!
+    trap "kill $SPID 2>/dev/null; exit 0" TERM INT
+    wait $SPID
+    exit 0
+    ;;
+  *)
+    echo '{"ok":true}'
+    exit 0
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dc, err := delta.NewClient(fakeBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := New(Config{
+		DataDir:     dataDir,
+		DeltaClient: dc,
+		IdleTTL:     time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	defer d.Shutdown()
+
+	ipc := &IPCClient{
+		DataDir: dataDir,
+		HTTP: &http.Client{
+			Transport: handlerTransport{h: d.Handler()},
+			Timeout:   5 * time.Second,
+		},
+	}
+	ctx := context.Background()
+
+	var resp HookResponse
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID:       "conv-stale-fence",
+		HookEventName:        "SessionStart",
+		Cwd:                  workDir,
+		CallerPID:            7171,
+		ExternalThreadID:     "th_mux_1",
+		ExternalMountDir:     workDir,
+		ExternalManagedMount: true,
+	}, &resp); err != nil {
+		t.Fatalf("SessionStart: %v", err)
+	}
+
+	// Start Turn 1 (turnSeq=1), wait for initial records to flush, then enqueue a stale Turn 1
+	// record, mark Turn 1 superseded, and finish Turn 1 with Stop.
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-stale-fence",
+		HookEventName:  "PreInvocation",
+		InvocationNum:  0,
+		LastUserInput:  "Turn 1",
+		CallerPID:      7171,
+	}, &resp); err != nil {
+		t.Fatalf("Turn 1 PreInvocation: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	sr := d.getRuntime("conv-stale-fence")
+	if sr == nil {
+		t.Fatal("expected runtime")
+	}
+	turn1Seq := int64(1)
+	if _, err := d.store.Enqueue("conv-stale-fence", []protocol.Update{protocol.NewAgentMessage("stale-msg", "leftover turn 1")}, &turn1Seq); err != nil {
+		t.Fatalf("enqueue leftover turn 1 record: %v", err)
+	}
+	sr.handleWatchEvent(delta.WatchEvent{Type: "producer.turn", Sequence: 1, Status: "superseded"})
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-stale-fence",
+		HookEventName:  "Stop",
+		CallerPID:      7171,
+	}, &resp); err != nil {
+		t.Fatalf("Turn 1 Stop: %v", err)
+	}
+
+	// Now start Turn 2 (new ActiveTurnSeq > 1). When outboxLoop flushes the leftover Turn 1
+	// record (fenced, turn_sequence=1) alongside Turn 2 (recorded), Turn 2 MUST NOT be superseded!
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-stale-fence",
+		HookEventName:  "PreInvocation",
+		InvocationNum:  0,
+		LastUserInput:  "Turn 2",
+		CallerPID:      7171,
+	}, &resp); err != nil {
+		t.Fatalf("Turn 2 PreInvocation: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		pending, err := d.store.Pending("conv-stale-fence")
+		if err == nil && len(pending) == 0 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	pending, err := d.store.Pending("conv-stale-fence")
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("expected all pending outbox records flushed/acknowledged, got len=%d err=%v", len(pending), err)
+	}
+
+	sr.mu.Lock()
+	superseded := sr.binding.Superseded
+	activeTurn := sr.binding.ActiveTurnSeq
+	sr.mu.Unlock()
+	if superseded || activeTurn == nil || *activeTurn <= 1 {
+		t.Fatalf("expected Turn 2 active and NOT superseded by stale Turn 1 fenced receipt, got superseded=%v activeTurn=%v", superseded, activeTurn)
+	}
+
+	var toolResp HookResponse
+	if err := ipc.PostJSON(ctx, "/api/hook", HookPayload{
+		ConversationID: "conv-stale-fence",
+		HookEventName:  "PreToolUse",
+		ToolCall:       &ToolCallPayload{ID: "tc-turn2", Name: "read_file"},
+		CallerPID:      7171,
+	}, &toolResp); err != nil {
+		t.Fatalf("Turn 2 PreToolUse: %v", err)
+	}
+	if toolResp.Decision != "allow" {
+		t.Fatalf("expected Turn 2 PreToolUse allow, got %+v", toolResp)
 	}
 }

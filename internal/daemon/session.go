@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 type SessionRuntime struct {
 	daemon  *Daemon
 	mu      sync.Mutex
+	syncMu  sync.Mutex
 	flushMu sync.Mutex
 	binding *store.SessionBinding
 	view    *remote.RemoteView
@@ -431,19 +433,33 @@ func (sr *SessionRuntime) flushOnceWithContext(ctx context.Context) time.Duratio
 	if len(batch) > 50 {
 		batch = batch[:50]
 	}
+	batchTurnBySeq := make(map[int64]*int64, len(batch))
+	for _, rec := range batch {
+		batchTurnBySeq[rec.Sequence] = rec.TurnSequence
+	}
 
 	receipts, err := sr.daemon.deltaClient.ThreadAppend(ctx, target, source, extID, delta.ProducerName, ackMode, batch)
 
 	var ackSeqs []int64
-	fenced := false
+	fencedTurnSeqs := make(map[int64]bool)
+	fencedUnknownTurn := false
 	for _, r := range receipts {
 		switch r.Disposition {
 		case "recorded", "duplicate":
 			ackSeqs = append(ackSeqs, r.Sequence)
 		case "fenced":
-			// Fenced records belong to a superseded turn; remove from outbox and stop turn.
+			// Fenced records belong to a superseded turn; remove from outbox and only supersede if
+			// they belong to the currently active turn.
 			ackSeqs = append(ackSeqs, r.Sequence)
-			fenced = true
+			ts := r.TurnSequence
+			if ts == nil {
+				ts = batchTurnBySeq[r.Sequence]
+			}
+			if ts != nil {
+				fencedTurnSeqs[*ts] = true
+			} else {
+				fencedUnknownTurn = true
+			}
 		}
 	}
 	if len(ackSeqs) > 0 {
@@ -451,7 +467,7 @@ func (sr *SessionRuntime) flushOnceWithContext(ctx context.Context) time.Duratio
 	}
 
 	sr.mu.Lock()
-	if fenced {
+	if sr.binding.ActiveTurnSeq != nil && (fencedTurnSeqs[*sr.binding.ActiveTurnSeq] || fencedUnknownTurn) {
 		sr.binding.Superseded = true
 		sr.binding.ActiveTurnSeq = nil
 	}
@@ -529,17 +545,77 @@ func (sr *SessionRuntime) BeginTurn(lastUserInput string) {
 			))
 		}
 		_ = sr.daemon.store.SaveSession(sr.binding)
-		_, _ = sr.daemon.store.Enqueue(sr.binding.ConversationID, updates, &turnSeq)
+		if recs, err := sr.daemon.store.Enqueue(sr.binding.ConversationID, updates, &turnSeq); err == nil && len(recs) > 0 {
+			sr.binding.NextSequence = recs[len(recs)-1].Sequence + 1
+		}
 		// Refresh binding after Enqueue updated NextSequence on disk.
-		if updated, err := sr.daemon.store.GetSession(sr.binding.ConversationID); err == nil && updated != nil {
+		if updated, err := sr.daemon.store.GetSession(sr.binding.ConversationID); err == nil && updated != nil && updated.NextSequence > sr.binding.NextSequence {
 			sr.binding.NextSequence = updated.NextSequence
 		}
 		sr.triggerFlush()
 	}
 }
 
+// ClearSupersededForNewTurn clears a stale Superseded flag when a brand-new user turn begins
+// (e.g. after a missed Stop hook or daemon restart), advancing past any unuploaded aborted steps
+// so they are not replayed. Returns false if the current invocation still belongs to the
+// superseded turn (or lacks a new user input), in which case the caller must terminate it.
+func (sr *SessionRuntime) ClearSupersededForNewTurn(invocationNum int, lastUserInput, transcriptPath string) bool {
+	sr.syncMu.Lock()
+	defer sr.syncMu.Unlock()
+
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+
+	if !sr.binding.Superseded {
+		return true
+	}
+	trimmed := strings.TrimSpace(lastUserInput)
+	if invocationNum != 0 || trimmed == "" {
+		return false
+	}
+
+	tp := strings.TrimSpace(transcriptPath)
+	if tp != "" {
+		sr.binding.TranscriptPath = tp
+	} else {
+		tp = sr.binding.TranscriptPath
+	}
+	if tp != "" {
+		if _, newOffset, newLastStep, err := transcript.ReadIncremental(tp, sr.binding.LastTranscriptOffset, sr.binding.LastStepIndex); err == nil {
+			sr.binding.LastTranscriptOffset = newOffset
+			sr.binding.LastStepIndex = newLastStep
+		}
+	}
+	sr.binding.Superseded = false
+	sr.binding.ActiveTurnSeq = nil
+	sr.lastTurnPrompt = ""
+	_ = sr.daemon.store.SaveSession(sr.binding)
+	return true
+}
+
+func (sr *SessionRuntime) refreshMetadata(callerPID int, transcriptPath string) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	changed := false
+	if callerPID > 0 && sr.binding.OwnerPID != callerPID {
+		sr.binding.OwnerPID = callerPID
+		changed = true
+	}
+	if transcriptPath != "" && sr.binding.TranscriptPath == "" {
+		sr.binding.TranscriptPath = transcriptPath
+		changed = true
+	}
+	if changed {
+		_ = sr.daemon.store.SaveSession(sr.binding)
+	}
+}
+
 // SyncTranscript incrementally reads Antigravity's transcript JSONL and enqueues new steps.
 func (sr *SessionRuntime) SyncTranscript(transcriptPath string, endTurn bool) {
+	sr.syncMu.Lock()
+	defer sr.syncMu.Unlock()
+
 	sr.mu.Lock()
 	if transcriptPath != "" {
 		sr.binding.TranscriptPath = transcriptPath
@@ -550,7 +626,8 @@ func (sr *SessionRuntime) SyncTranscript(transcriptPath string, endTurn bool) {
 	lastStep := sr.binding.LastStepIndex
 	checkoutDir := sr.binding.CheckoutDir
 	convID := sr.binding.ConversationID
-	turnSeq := sr.binding.ActiveTurnSeq
+	superseded := sr.binding.Superseded
+	lastPrompt := sr.lastTurnPrompt
 	parentExt := ""
 	if sr.binding.ParentConversationID != "" {
 		if pSess, _ := sr.daemon.store.GetSession(sr.binding.ParentConversationID); pSess != nil {
@@ -559,47 +636,94 @@ func (sr *SessionRuntime) SyncTranscript(transcriptPath string, endTurn bool) {
 	}
 	sr.mu.Unlock()
 
-	var updates []protocol.Update
+	if superseded {
+		var (
+			newOffset   int64
+			newLastStep int
+			readErr     error
+		)
+		if transcriptPath != "" {
+			_, newOffset, newLastStep, readErr = transcript.ReadIncremental(transcriptPath, offset, lastStep)
+		}
+		sr.mu.Lock()
+		if transcriptPath != "" && readErr == nil {
+			sr.binding.LastTranscriptOffset = newOffset
+			sr.binding.LastStepIndex = newLastStep
+		}
+		if endTurn {
+			sr.binding.Superseded = false
+			sr.binding.ActiveTurnSeq = nil
+			sr.lastTurnPrompt = ""
+		}
+		sr.binding.LastActivityAt = time.Now().UTC()
+		_ = sr.daemon.store.SaveSession(sr.binding)
+		sr.mu.Unlock()
+		return
+	}
+
+	var (
+		updates     []protocol.Update
+		hasNewRead  bool
+		newOffset   int64
+		newLastStep int
+	)
 	if transcriptPath != "" {
-		steps, newOffset, newLastStep, err := transcript.ReadIncremental(transcriptPath, offset, lastStep)
-		if err == nil && (len(steps) > 0 || newOffset != offset) {
+		var steps []transcript.Step
+		var readErr error
+		steps, newOffset, newLastStep, readErr = transcript.ReadIncremental(transcriptPath, offset, lastStep)
+		if readErr == nil && (len(steps) > 0 || newOffset != offset) {
+			hasNewRead = true
 			// Skip duplicate USER_INPUT if we already recorded it directly in BeginTurn.
 			filtered := make([]transcript.Step, 0, len(steps))
 			for _, st := range steps {
 				if st.Type == "USER_INPUT" {
 					txt := transcript.ExtractUserText(st.Content)
-					sr.mu.Lock()
-					alreadySent := txt != "" && txt == sr.lastTurnPrompt
-					sr.mu.Unlock()
-					if alreadySent {
+					if txt != "" && txt == lastPrompt {
 						continue
 					}
 				}
 				filtered = append(filtered, st)
 			}
 			updates = transcript.TranslateSteps(filtered, checkoutDir, parentExt, sr.tracker)
-			sr.mu.Lock()
-			sr.binding.LastTranscriptOffset = newOffset
-			sr.binding.LastStepIndex = newLastStep
-			_ = sr.daemon.store.SaveSession(sr.binding)
-			sr.mu.Unlock()
 		}
 	}
 
+	sr.mu.Lock()
+	if hasNewRead {
+		sr.binding.LastTranscriptOffset = newOffset
+		sr.binding.LastStepIndex = newLastStep
+	}
+	if sr.binding.Superseded {
+		if endTurn {
+			sr.binding.Superseded = false
+			sr.binding.ActiveTurnSeq = nil
+			sr.lastTurnPrompt = ""
+		}
+		sr.binding.LastActivityAt = time.Now().UTC()
+		_ = sr.daemon.store.SaveSession(sr.binding)
+		sr.mu.Unlock()
+		return
+	}
+
+	var turnSeq *int64
+	if sr.binding.ActiveTurnSeq != nil {
+		v := *sr.binding.ActiveTurnSeq
+		turnSeq = &v
+	}
 	if endTurn && turnSeq != nil {
 		updates = append(updates, protocol.NewStateUpdate("idle"))
 	}
-
 	if len(updates) > 0 {
-		_, _ = sr.daemon.store.Enqueue(convID, updates, turnSeq)
-	}
-
-	sr.mu.Lock()
-	if updated, err := sr.daemon.store.GetSession(convID); err == nil && updated != nil {
-		sr.binding.NextSequence = updated.NextSequence
+		if recs, err := sr.daemon.store.Enqueue(convID, updates, turnSeq); err == nil && len(recs) > 0 {
+			sr.binding.NextSequence = recs[len(recs)-1].Sequence + 1
+		}
+		if updated, err := sr.daemon.store.GetSession(convID); err == nil && updated != nil && updated.NextSequence > sr.binding.NextSequence {
+			sr.binding.NextSequence = updated.NextSequence
+		}
 	}
 	if endTurn {
 		sr.binding.ActiveTurnSeq = nil
+		sr.lastTurnPrompt = ""
 	}
 	sr.binding.LastActivityAt = time.Now().UTC()
 	_ = sr.daemon.store.SaveSession(sr.binding)

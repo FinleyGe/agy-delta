@@ -225,10 +225,14 @@ func (s *Store) getSessionLocked(convID string) (*SessionBinding, error) {
 	return &sb, nil
 }
 
-// SaveSession atomically persists a SessionBinding.
+// SaveSession atomically persists a SessionBinding, preserving any higher on-disk NextSequence
+// so a concurrent caller holding a stale SessionBinding snapshot cannot regress sequence numbers.
 func (s *Store) SaveSession(sb *SessionBinding) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if existing, err := s.getSessionLocked(sb.ConversationID); err == nil && existing != nil && existing.NextSequence > sb.NextSequence {
+		sb.NextSequence = existing.NextSequence
+	}
 	return s.saveSessionLocked(sb)
 }
 
